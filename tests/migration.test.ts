@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { MemoService } from "../src/features/memo.js";
 import { runMigration } from "../src/migration/index.js";
 import { openStore } from "../src/store.js";
 
@@ -87,6 +88,16 @@ test("preview creates nothing; apply imports source formats including a deleted 
   assert.equal(again.applied, false);
   assert.equal(again.summary.memo.identical, 1);
   assert.equal(again.summary.profile.identical, 1);
+  const writable = openStore(o.database);
+  try {
+    const memos = new MemoService(writable, o.guild);
+    assert.equal(memos.resolve("삭제됨").kind, "missing");
+    assert.equal(memos.write("삭제됨", "", "restore"), 6);
+    assert.equal(memos.current("삭제됨")?.body, body);
+    assert.equal(memos.current("삭제됨")?.deleted, 0);
+  } finally {
+    writable.close();
+  }
 });
 
 test("conflict and damaged input never overwrite; explicit partial apply produces a restorable backup", async (t) => {

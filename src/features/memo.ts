@@ -79,9 +79,9 @@ export class MemoService {
               ? revisionOf(
                   this.db
                     .prepare(
-                      "SELECT * FROM memo_revision WHERE guild=? AND title=? AND revision<? AND deleted=0 ORDER BY revision DESC LIMIT 1",
+                      "SELECT * FROM memo_revision WHERE guild=? AND title=? AND revision<=? AND deleted=0 ORDER BY revision DESC LIMIT 1",
                     )
-                    .get(this.guild, title, current.revision),
+                    .get(this.guild, title, current.revision - (current.deleted ? 0 : 1)),
                 )
               : this.revision(title, from);
           if (!prior) return null;
