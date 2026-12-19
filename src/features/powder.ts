@@ -72,6 +72,11 @@ export function powderReply(result: PowderResult) {
     .setTitle(save.title.slice(0, 256))
     .setURL(`https://powdertoy.co.uk/Browse/View.html?ID=${save.id}`)
     .setAuthor({ name: (save.author || "작성자 미상").slice(0, 256) })
+    .setImage(`https://static.powdertoy.co.uk/${save.id}.png`)
+    .addFields({
+      name: "파일",
+      value: `[다운로드](https://powdertoy.co.uk/GetSave.util?ID=${save.id})`,
+    })
     .setDescription(save.description.slice(0, 4096) || "작품 설명이 없어요.");
   if (save.votes) embed.setFooter({ text: save.votes });
   return { embeds: [embed] };

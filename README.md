@@ -27,7 +27,7 @@ npm start
 | 운영 | `/welcome`, `/punish`, `/release`, `/presence` |
 | 서브채널 | `/subchannel request`, `list`, `join`, `leave`, `close`, `adopt`, `review` |
 
-기존 채널과 역할은 `/subchannel adopt`로 연결할 수 있다. 접두사 명령·스크립트 실행·자동 제재·옛 앱 실행 링크는 현재 제공하지 않는다.
+명령은 Discord 슬래시 메뉴에서 실행한다. 기존 채널과 역할은 `/subchannel adopt`로 연결할 수 있다. 메모 원문은 `/memo raw`로 받을 수 있으며, 카드에 표시할 수 없는 긴 메모는 원문을 함께 첨부한다. 메모 속 코드는 실행하지 않는다. 자동 제재와 옛 앱 실행 링크는 현재 제공하지 않는다.
 
 ## 문서
 

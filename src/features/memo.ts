@@ -8,6 +8,7 @@ import {
 } from "discord.js";
 import type { Config } from "../config.js";
 import { transaction } from "../store.js";
+import { memoCard } from "./memo-card.js";
 
 interface MemoRow {
   revision: number;
@@ -214,13 +215,13 @@ export async function memoReply(
       return {
         content: result.kind === "cycle" ? "메모 링크가 서로를 가리키고 있어요." : "메모가 없어요.",
       };
-    if (result.row.body.length > 1700) {
-      return {
-        content: `${result.title} · rev ${result.row.revision}`,
-        files: [memoFile(result.row)],
-      };
-    }
-    return { content: `**${result.title}** · rev ${result.row.revision}\n${result.row.body}` };
+    const { embed, truncated } = memoCard(
+      result.title,
+      result.row.body,
+      result.row.revision,
+      result.row.updated_at,
+    );
+    return truncated ? { embeds: [embed], files: [memoFile(result.row)] } : { embeds: [embed] };
   }
   if (action === "raw" || action === "revision") {
     const row =
