@@ -796,6 +796,24 @@ test("a confirmed renamed channel remains joinable under its new name and keeps 
   }
 });
 
+test("closing a renamed channel removes only its recorded, still-isolated role", async () => {
+  for (const denyElsewhere of [false, true]) {
+    const f = topologyFixture();
+    try {
+      f.db.exec("INSERT INTO subchannel_created VALUES ('1','mapped')");
+      f.renameRole("stickman-room");
+      f.renameChannel("renamed");
+      await f.channels.restoreLegacy(f.guild);
+      if (denyElsewhere) f.addDenyOnlyOverwrite();
+      await f.channels.close(f.guild, "2", "mapped");
+      assert.deepEqual(f.deletedChannels, ["10"]);
+      assert.deepEqual(f.deletedRoles, denyElsewhere ? [] : ["14"]);
+    } finally {
+      f.db.close();
+    }
+  }
+});
+
 test("a confirmed deleted channel is archived and its name is reusable immediately", async () => {
   const f = topologyFixture();
   try {
