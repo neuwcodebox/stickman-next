@@ -10,6 +10,7 @@ import {
   type Guild,
   OverwriteType,
   PermissionFlagsBits,
+  RESTJSONErrorCodes,
 } from "discord.js";
 import type { Config } from "../src/config.js";
 import {
@@ -120,12 +121,17 @@ function fixture(
       },
     ],
   ]);
+  let missingChannel: Error | undefined;
+  let roleInventoryError: Error | undefined;
   const guild = {
     id: "1",
     roles: {
       everyone: { permissions: { bitfield: permissions.everyone ?? 0n } },
       cache: roles,
-      fetch: async (id?: string) => (id ? roles.get(id) : roles),
+      fetch: async (id?: string) => {
+        if (!id && roleInventoryError) throw roleInventoryError;
+        return id ? roles.get(id) : roles;
+      },
     },
     members: {
       me: { id: "15", permissions: { has: () => true } },
@@ -134,13 +140,15 @@ function fixture(
     },
     channels: {
       cache: channelMap,
-      fetch: async (id?: string) =>
-        id
+      fetch: async (id?: string) => {
+        if (id === "10" && missingChannel) throw missingChannel;
+        return id
           ? channelMap.get(id)
           : {
               values: () => channelMap.values(),
               some: (test: (value: unknown) => boolean) => [...channelMap.values()].some(test),
-            },
+            };
+      },
     },
   } as unknown as Guild;
   return {
@@ -151,6 +159,22 @@ function fixture(
     targetPermissions,
     deletedRoles,
     deletedChannels,
+    renameChannel: (name: string) => {
+      Object.assign(channelMap.get("10") ?? {}, { name });
+    },
+    renameRole: (name: string) => {
+      Object.assign(roles.get("14") ?? {}, { name });
+    },
+    deleteChannelFromSnapshot: (error?: Error) => {
+      channelMap.delete("10");
+      missingChannel = error;
+    },
+    deleteRoleFromSnapshot: () => {
+      roles.delete("14");
+    },
+    failRoleInventory: () => {
+      roleInventoryError = new Error("Temporary role API failure");
+    },
     addDenyOnlyOverwrite: () => {
       channelMap.set("20", {
         id: "20",
@@ -721,6 +745,129 @@ test("automatic spam penalties never shorten a staff suspension", async () => {
     } finally {
       f.db.close();
     }
+  }
+});
+
+function topologyFixture() {
+  const f = fixture();
+  const channels = new Subchannels(f.db, { ...config, subchannelCategoryId: "9" });
+  f.db.exec("INSERT INTO subchannel VALUES ('1','mapped','room','topic','2','10','14','active')");
+  return { ...f, channels };
+}
+
+function channelError(code: number) {
+  return new DiscordAPIError(
+    { message: "fake channel error", code },
+    code,
+    code === RESTJSONErrorCodes.UnknownChannel ? 404 : 403,
+    "GET",
+    "https://discord.com/api/v10/channels/10",
+    {},
+  );
+}
+
+test("a confirmed renamed channel remains joinable under its new name and keeps its mapping", async () => {
+  const f = topologyFixture();
+  try {
+    f.renameChannel("room-after-rename");
+    f.renameRole("renamed-role");
+    await f.channels.restoreLegacy(f.guild);
+    assert.deepEqual(
+      f.channels.list(f.guild).map((item) => ({ ...item })),
+      [{ name: "room-after-rename", topic: "topic" }],
+    );
+    assert.equal(f.channels.lookup(f.guild, "room-after-rename").role_id, "14");
+    assert.throws(() => f.channels.lookup(f.guild, "room"), /등록된 채널/);
+    assert.equal(
+      await f.channels.membership(f.guild, "3", "room-after-rename", true),
+      "참여 완료.",
+    );
+    assert.deepEqual(
+      { ...f.db.prepare("SELECT event,old_name,new_name FROM subchannel_topology_history").get() },
+      { event: "channel_renamed", old_name: "room", new_name: "room-after-rename" },
+    );
+    await f.channels.restoreLegacy(f.guild);
+    assert.equal(
+      f.db.prepare("SELECT count(*) AS count FROM subchannel_topology_history").get()?.count,
+      1,
+    );
+  } finally {
+    f.db.close();
+  }
+});
+
+test("closing a renamed channel removes only its recorded, still-isolated role", async () => {
+  for (const denyElsewhere of [false, true]) {
+    const f = topologyFixture();
+    try {
+      f.db.exec("INSERT INTO subchannel_created VALUES ('1','mapped')");
+      f.renameRole("stickman-room");
+      f.renameChannel("renamed");
+      await f.channels.restoreLegacy(f.guild);
+      if (denyElsewhere) f.addDenyOnlyOverwrite();
+      await f.channels.close(f.guild, "2", "mapped");
+      assert.deepEqual(f.deletedChannels, ["10"]);
+      assert.deepEqual(f.deletedRoles, denyElsewhere ? [] : ["14"]);
+    } finally {
+      f.db.close();
+    }
+  }
+});
+
+test("a confirmed deleted channel is archived and its name is reusable immediately", async () => {
+  const f = topologyFixture();
+  try {
+    f.deleteChannelFromSnapshot(channelError(RESTJSONErrorCodes.UnknownChannel));
+    const request = await f.channels.request(f.guild, "3", "room", "new room");
+    assert.ok(request.id !== "mapped");
+    assert.deepEqual(f.channels.list(f.guild), []);
+    assert.deepEqual(
+      {
+        ...f.db.prepare("SELECT state,channel_id,role_id FROM subchannel WHERE id='mapped'").get(),
+      },
+      { state: "closed", channel_id: "10", role_id: "14" },
+    );
+    assert.equal(
+      f.db.prepare("SELECT event FROM subchannel_topology_history").get()?.event,
+      "channel_deleted",
+    );
+    assert.deepEqual([...f.deletedChannels, ...f.deletedRoles], []);
+  } finally {
+    f.db.close();
+  }
+});
+
+test("unknown visibility or a failed inventory never retires an active mapping", async () => {
+  const f = topologyFixture();
+  try {
+    f.deleteChannelFromSnapshot(channelError(RESTJSONErrorCodes.MissingAccess));
+    await f.channels.restoreLegacy(f.guild);
+    await assert.rejects(() => f.channels.request(f.guild, "3", "room", "new"), /이미 사용 중/);
+    f.deleteChannelFromSnapshot(new Error("Temporary channel API failure"));
+    await f.channels.restoreLegacy(f.guild);
+    assert.equal(f.channels.lookup(f.guild, "room").state, "active");
+    f.failRoleInventory();
+    await assert.rejects(() => f.channels.restoreLegacy(f.guild), /Temporary/);
+    assert.equal(f.channels.lookup(f.guild, "room").state, "active");
+    assert.equal(f.db.prepare("SELECT event FROM subchannel_topology_history").get(), undefined);
+  } finally {
+    f.db.close();
+  }
+});
+
+test("a successful full role inventory records a deleted role without deleting the channel", async () => {
+  const f = topologyFixture();
+  try {
+    f.deleteRoleFromSnapshot();
+    await f.channels.restoreLegacy(f.guild);
+    assert.deepEqual(f.channels.list(f.guild), []);
+    assert.equal(
+      f.db.prepare("SELECT event FROM subchannel_topology_history").get()?.event,
+      "role_deleted",
+    );
+    assert.deepEqual([...f.deletedChannels, ...f.deletedRoles], []);
+  } finally {
+    f.db.close();
   }
 });
 
