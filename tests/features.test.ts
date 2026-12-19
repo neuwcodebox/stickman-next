@@ -124,25 +124,18 @@ test("legacy XP channel names only resolve unique text channels; explicit IDs wi
   assert.equal(legacyXpConfig(config, { ...works, name: "constructor" }, [works]), config);
 });
 
-test("legacy recent is ordered, retains repeated edits, and starts empty after a bot restart", (t) => {
+test("recent memo list keeps the newest 20 distinct titles", (t) => {
   const db = openStore(":memory:");
   t.after(() => db.close());
-  const service = new MemoService(db, "1");
-  service.write("a", "0", "set");
-  service.write("a", "1", "set");
-  service.write("a", "", "delete");
+  const addMemo = db.prepare("INSERT INTO memo VALUES (?, ?, ?, ?, ?, ?)");
+  const titles = Array.from({ length: 21 }, (_, index) => `메모 ${index + 1}`);
+  for (const [index, title] of titles.entries()) {
+    const updated = new Date(Date.UTC(2020, 0, index + 1)).toISOString();
+    addMemo.run("1", title, 0, 0, "내용", updated);
+  }
   assert.deepEqual(
-    service.list("", true).map((r) => [r.title, r.revision]),
-    [
-      ["a", 0],
-      ["a", 1],
-    ],
-  );
-  assert.deepEqual(new MemoService(db, "1").list("", true), []);
-  for (let i = 0; i < 21; i++) service.write("b", String(i), "set");
-  assert.deepEqual(
-    service.list("", true).map((r) => r.revision),
-    Array.from({ length: 20 }, (_, i) => i + 1),
+    new MemoService(db, "1").list("", true).map(({ title }) => title),
+    titles.slice(1).reverse(),
   );
 });
 
