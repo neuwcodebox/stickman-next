@@ -33,4 +33,5 @@ jobs:
           labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
       - env:
           IMAGE: ghcr.io/${{ github.repository }}@${{ steps.build.outputs.digest }}
-        run: printf 'Image: `%s`\n' "$IMAGE" >> "$GITHUB_STEP_SUMMARY"
+        run: |
+          printf 'Image: `%s`\n' "$IMAGE" >> "$GITHUB_STEP_SUMMARY"
