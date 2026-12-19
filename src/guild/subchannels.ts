@@ -1,0 +1,383 @@
+import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import {
+  ChannelType,
+  type Guild,
+  OverwriteType,
+  PermissionFlagsBits,
+  type Role,
+  type TextChannel,
+} from "discord.js";
+import type { Config } from "../config.js";
+import {
+  fetchMember,
+  GuildActionError,
+  manageableRole,
+  requireBotPermissions,
+  requireStaff,
+} from "./access.js";
+
+type Entry = {
+  id: string;
+  name: string;
+  topic: string;
+  requester: string;
+  channel_id: string | null;
+  role_id: string | null;
+  state: string;
+};
+const view = PermissionFlagsBits.ViewChannel;
+const requestId = () => randomUUID();
+
+export function normalizeChannelName(input: string): string {
+  const name = input.trim().toLowerCase().replace(/\s+/gu, "-");
+  if (!/^[\p{L}\p{N}-]{1,10}$/u.test(name)) {
+    throw new GuildActionError(
+      "소문자·한글 등 문자, 숫자, 하이픈으로 10자 이내 이름을 입력하세요.",
+    );
+  }
+  return name;
+}
+
+export function privateOverwrites(everyoneId: string, roleId: string, botId: string) {
+  return [
+    { id: everyoneId, type: OverwriteType.Role, deny: [view] },
+    { id: roleId, type: OverwriteType.Role, allow: [view] },
+    { id: botId, type: OverwriteType.Member, allow: [view] },
+  ];
+}
+
+export class Subchannels {
+  constructor(
+    private readonly db: DatabaseSync,
+    private readonly config: Config,
+  ) {
+    db.exec(`CREATE TABLE IF NOT EXISTS subchannel (
+      guild TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, topic TEXT NOT NULL,
+      requester TEXT NOT NULL, channel_id TEXT, role_id TEXT, state TEXT NOT NULL,
+      PRIMARY KEY (guild,id)
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS subchannel_live_name ON subchannel(guild,name)
+      WHERE state NOT IN ('rejected','closed');
+    CREATE UNIQUE INDEX IF NOT EXISTS subchannel_channel ON subchannel(guild,channel_id) WHERE state <> 'closed';
+    CREATE UNIQUE INDEX IF NOT EXISTS subchannel_role ON subchannel(guild,role_id) WHERE state <> 'closed';
+    CREATE TABLE IF NOT EXISTS subchannel_created (guild TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(guild,id));`);
+  }
+
+  async request(guild: Guild, user: string, rawName: string, topic: string): Promise<Entry> {
+    const category = await this.category(guild);
+    const actor = await fetchMember(guild, user);
+    if (!this.config.memberRoleId || !actor.roles.cache.has(this.config.memberRoleId)) {
+      throw new GuildActionError("회원 역할이 필요합니다.");
+    }
+    const name = normalizeChannelName(rawName);
+    this.checkName(guild, name);
+    if (
+      (await guild.channels.fetch()).some((c) => c?.parentId === category.id && c.name === name)
+    ) {
+      throw new GuildActionError("이미 같은 이름의 채널이 있습니다.");
+    }
+    const record = {
+      id: requestId(),
+      name,
+      topic: topic.trim(),
+      requester: user,
+      channel_id: null,
+      role_id: null,
+      state: "pending",
+    };
+    if (!record.topic) throw new GuildActionError("채널 주제를 입력하세요.");
+    this.db
+      .prepare(
+        "INSERT INTO subchannel (guild,id,name,topic,requester,state) VALUES (?,?,?,?,?,'pending')",
+      )
+      .run(guild.id, record.id, name, record.topic, user);
+    return record;
+  }
+
+  list(guild: Guild) {
+    this.scope(guild);
+    return this.db
+      .prepare("SELECT name,topic FROM subchannel WHERE guild=? AND state='active' ORDER BY name")
+      .all(guild.id) as { name: string; topic: string }[];
+  }
+
+  reviewEntries(guild: Guild): Entry[] {
+    this.scope(guild);
+    return this.db
+      .prepare(
+        "SELECT * FROM subchannel WHERE guild=? AND state IN ('creating','closing','needs_review') ORDER BY name",
+      )
+      .all(guild.id) as Entry[];
+  }
+
+  lookup(guild: Guild, name: string): Entry {
+    this.scope(guild);
+    const item = this.db
+      .prepare("SELECT * FROM subchannel WHERE guild=? AND name=? AND state='active'")
+      .get(guild.id, normalizeChannelName(name)) as Entry | undefined;
+    if (!item) throw new GuildActionError("등록된 채널이 없습니다.");
+    return item;
+  }
+
+  async decide(guild: Guild, actor: string, id: string, approve: boolean) {
+    const category = await this.category(guild);
+    const moderator = await requireStaff(guild, actor, this.config.staffRoleId);
+    if (approve && !moderator.permissions.has(PermissionFlagsBits.ManageChannels)) {
+      throw new GuildActionError("채널을 승인하려면 채널 관리 권한이 필요합니다.");
+    }
+    const item = this.find(guild.id, id);
+    if (item.state !== "pending") throw new GuildActionError("이미 처리된 신청입니다.");
+    if (!approve) {
+      this.claim(guild.id, id, "pending", "rejected");
+      return "채널 신청을 거절했습니다.";
+    }
+
+    const bot = await requireBotPermissions(guild, true);
+    const applicant = await fetchMember(guild, item.requester);
+    if (!this.config.memberRoleId || !applicant.roles.cache.has(this.config.memberRoleId)) {
+      throw new GuildActionError("신청자가 더 이상 회원이 아닙니다.");
+    }
+    if (
+      (await guild.channels.fetch()).some(
+        (c) => c?.parentId === category.id && c.name === item.name,
+      )
+    ) {
+      throw new GuildActionError("같은 이름의 채널이 이미 있어 생성할 수 없습니다.");
+    }
+    this.claim(guild.id, id, "pending", "creating");
+    let roleId: string | null = null;
+    let channelId: string | null = null;
+    try {
+      const role = await guild.roles.create({
+        name: `stickman-${item.name}`,
+        permissions: [],
+        mentionable: false,
+        reason: "Approved Stickman subchannel",
+      });
+      roleId = role.id;
+      this.db
+        .prepare("UPDATE subchannel SET role_id=? WHERE guild=? AND id=?")
+        .run(roleId, guild.id, id);
+      if (!role.editable) throw new Error("new role not editable");
+      const created = await guild.channels.create({
+        name: item.name,
+        type: ChannelType.GuildText,
+        parent: category.id,
+        topic: item.topic,
+        permissionOverwrites: privateOverwrites(guild.id, roleId, bot.id),
+        reason: "Approved Stickman subchannel",
+      });
+      channelId = created.id;
+      this.db
+        .prepare("UPDATE subchannel SET channel_id=? WHERE guild=? AND id=?")
+        .run(channelId, guild.id, id);
+      await this.channel(guild, channelId, roleId, category.id, bot.id);
+      this.db.prepare("INSERT INTO subchannel_created (guild,id) VALUES (?,?)").run(guild.id, id);
+      this.claim(guild.id, id, "creating", "active");
+      return `채널을 만들었습니다. /subchannel join name:${item.name}으로 참여할 수 있습니다.`;
+    } catch {
+      // Roll back only IDs returned by this request. If an API outcome is unknown,
+      // keep the record unavailable for joining and require staff inspection.
+      const knownChannel = channelId;
+      if (knownChannel)
+        await guild.channels
+          .delete(knownChannel, "Rollback incomplete Stickman creation")
+          .catch(() => undefined);
+      const knownRole = roleId;
+      if (knownRole)
+        await guild.roles
+          .delete(knownRole, "Rollback incomplete Stickman creation")
+          .catch(() => undefined);
+      this.review(guild.id, id);
+      throw new GuildActionError(
+        "채널 생성을 확인하지 못했습니다. 운영자 확인 대기 상태로 기록했습니다.",
+      );
+    }
+  }
+
+  async abandonUnpublished(guild: Guild, id: string) {
+    this.scope(guild);
+    this.claim(guild.id, id, "pending", "rejected");
+  }
+
+  async membership(guild: Guild, user: string, name: string, join: boolean) {
+    const category = await this.category(guild);
+    const item = this.lookup(guild, name);
+    const actor = await fetchMember(guild, user);
+    const bot = await requireBotPermissions(guild, false);
+    if (
+      join &&
+      (!this.config.memberRoleId ||
+        !actor.roles.cache.has(this.config.memberRoleId) ||
+        (this.config.punishRoleId && actor.roles.cache.has(this.config.punishRoleId)))
+    ) {
+      throw new GuildActionError("정지되지 않은 회원만 참여할 수 있습니다.");
+    }
+    const role = await manageableRole(guild, item.role_id ?? undefined);
+    if (join) {
+      const channel = await this.channel(guild, item.channel_id, role.id, category.id, bot.id);
+      await this.isolatedRole(guild, channel.id, role);
+    }
+    if (this.find(guild.id, item.id).state !== "active")
+      throw new GuildActionError("채널 변경이 진행 중입니다.");
+    if (join) await actor.roles.add(role, "Stickman subchannel join");
+    else await actor.roles.remove(role, "Stickman subchannel leave");
+    if ((await fetchMember(guild, user)).roles.cache.has(role.id) !== join) {
+      throw new GuildActionError("참가 역할을 변경했는지 확인하지 못했습니다.");
+    }
+    return join ? "참여 완료." : "탈퇴 완료.";
+  }
+
+  async adopt(guild: Guild, actor: string, channelId: string, roleId: string) {
+    const category = await this.category(guild);
+    const moderator = await requireStaff(guild, actor, this.config.staffRoleId);
+    const bot = await requireBotPermissions(guild, true);
+    const role = await manageableRole(guild, roleId);
+    if (
+      !moderator.permissions.has(PermissionFlagsBits.ManageChannels) ||
+      (moderator.id !== guild.ownerId && moderator.roles.highest.comparePositionTo(role) <= 0) ||
+      [this.config.memberRoleId, this.config.staffRoleId, this.config.punishRoleId].includes(roleId)
+    ) {
+      throw new GuildActionError("이 역할과 채널을 가져올 권한이 없습니다.");
+    }
+    const channel = await this.channel(guild, channelId, roleId, category.id, bot.id);
+    await this.isolatedRole(guild, channel.id, role);
+
+    const name = normalizeChannelName(channel.name);
+    this.checkName(guild, name);
+    this.db
+      .prepare(
+        "INSERT INTO subchannel (guild,id,name,topic,requester,channel_id,role_id,state) VALUES (?,?,?,?,?,?,?,'active')",
+      )
+      .run(guild.id, requestId(), name, channel.topic ?? "", actor, channel.id, role.id);
+    return "기존 채널과 역할을 그대로 연결했습니다.";
+  }
+
+  async close(guild: Guild, user: string, id: string) {
+    const category = await this.category(guild);
+    const actor = await requireStaff(guild, user, this.config.staffRoleId);
+    const bot = await requireBotPermissions(guild, true);
+    const item = this.find(guild.id, id);
+    const role = await manageableRole(guild, item.role_id ?? undefined);
+    if (
+      !actor.permissions.has(PermissionFlagsBits.ManageChannels) ||
+      (actor.id !== guild.ownerId && actor.roles.highest.comparePositionTo(role) <= 0)
+    ) {
+      throw new GuildActionError("채널과 역할을 삭제할 권한이 없습니다.");
+    }
+    const channel = await this.channel(guild, item.channel_id, role.id, category.id, bot.id);
+    this.claim(guild.id, id, "active", "closing");
+    try {
+      await channel.delete("Confirmed Stickman subchannel closure");
+      // Existing roles may be shared by other resources; never delete an adopted role.
+      if (role.name === `stickman-${item.name}` && this.createdByBot(guild.id, id)) {
+        await role.delete("Confirmed Stickman subchannel closure");
+      }
+      this.claim(guild.id, id, "closing", "closed");
+      return "채널을 폐쇄했습니다.";
+    } catch {
+      this.review(guild.id, id);
+      throw new GuildActionError(
+        "폐쇄를 확인하지 못했습니다. 기록의 채널과 역할 상태를 운영자가 확인해야 합니다.",
+      );
+    }
+  }
+
+  private createdByBot(guild: string, id: string) {
+    return Boolean(
+      this.db.prepare("SELECT 1 FROM subchannel_created WHERE guild=? AND id=?").get(guild, id),
+    );
+  }
+
+  private async isolatedRole(guild: Guild, channelId: string, role: Role) {
+    if (
+      [this.config.memberRoleId, this.config.staffRoleId, this.config.punishRoleId].includes(
+        role.id,
+      ) ||
+      role.permissions.bitfield !== 0n ||
+      (await guild.channels.fetch()).some(
+        (candidate) =>
+          candidate !== null &&
+          candidate.id !== channelId &&
+          "permissionOverwrites" in candidate &&
+          (candidate.permissionOverwrites.cache.get(role.id)?.allow.bitfield ?? 0n) !== 0n,
+      )
+    ) {
+      throw new GuildActionError("참가 역할이 다른 권한도 부여하고 있어 사용할 수 없습니다.");
+    }
+  }
+
+  private scope(guild: Guild) {
+    if (guild.id !== this.config.guildId)
+      throw new GuildActionError("설정된 서버에서만 사용할 수 있습니다.");
+  }
+
+  private async category(guild: Guild) {
+    this.scope(guild);
+    const id = this.config.subchannelCategoryId;
+    const channel = id ? await guild.channels.fetch(id, { force: true }) : null;
+    if (channel?.type !== ChannelType.GuildCategory)
+      throw new GuildActionError("서브채널 카테고리를 먼저 설정하세요.");
+    return channel;
+  }
+
+  private async channel(
+    guild: Guild,
+    id: string | null,
+    roleId: string,
+    categoryId: string,
+    botId: string,
+  ): Promise<TextChannel> {
+    const channel = id ? await guild.channels.fetch(id, { force: true }) : null;
+    if (channel?.type !== ChannelType.GuildText || channel.parentId !== categoryId) {
+      throw new GuildActionError("매핑된 채널이 지정 카테고리에 없습니다.");
+    }
+    const rules = channel.permissionOverwrites.cache;
+    if (
+      !rules.get(guild.id)?.deny.has(view) ||
+      !rules.get(roleId)?.allow.has(view) ||
+      rules.some((r) => r.allow.has(view) && r.id !== roleId && r.id !== botId)
+    ) {
+      throw new GuildActionError("채널 권한이 예상 상태가 아닙니다. 운영자가 먼저 확인해 주세요.");
+    }
+    return channel;
+  }
+
+  private checkName(guild: Guild, name: string) {
+    if (
+      this.db
+        .prepare(
+          "SELECT 1 FROM subchannel WHERE guild=? AND name=? AND state NOT IN ('rejected','closed')",
+        )
+        .get(guild.id, name)
+    ) {
+      throw new GuildActionError("이미 사용 중이거나 신청된 채널 이름입니다.");
+    }
+  }
+
+  private find(guild: string, id: string): Entry {
+    const row = this.db.prepare("SELECT * FROM subchannel WHERE guild=? AND id=?").get(guild, id) as
+      | Entry
+      | undefined;
+    if (!row) throw new GuildActionError("신청 또는 채널 기록을 찾을 수 없습니다.");
+    return row;
+  }
+
+  private claim(guild: string, id: string, from: string, to: string) {
+    if (
+      !this.db
+        .prepare("UPDATE subchannel SET state=? WHERE guild=? AND id=? AND state=?")
+        .run(to, guild, id, from).changes
+    ) {
+      throw new GuildActionError("이미 처리됐거나 상태가 바뀌었습니다.");
+    }
+  }
+
+  private review(guild: string, id: string) {
+    this.db
+      .prepare("UPDATE subchannel SET state='needs_review' WHERE guild=? AND id=?")
+      .run(guild, id);
+    console.warn("stickman subchannel requires review", { guild, id });
+  }
+}

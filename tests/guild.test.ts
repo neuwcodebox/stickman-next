@@ -1,0 +1,190 @@
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { ChannelType, type Guild, OverwriteType, PermissionFlagsBits } from "discord.js";
+import type { Config } from "../src/config.js";
+import { Moderation } from "../src/guild/moderation.js";
+import { normalizeChannelName, privateOverwrites, Subchannels } from "../src/guild/subchannels.js";
+
+const config: Config = {
+  guildId: "1",
+  database: ":memory:",
+  memberRoleId: "11",
+  staffRoleId: "12",
+  punishRoleId: "13",
+};
+
+function fixture() {
+  const db = new DatabaseSync(":memory:");
+  db.exec(
+    "CREATE TABLE punishment (guild TEXT, user TEXT, until TEXT, state TEXT, legacy_raw TEXT, count INTEGER DEFAULT 0, PRIMARY KEY (guild,user))",
+  );
+  const rank = (position: number) => ({
+    comparePositionTo: (role: { position: number }) => position - role.position,
+    position,
+  });
+  const roles = new Map([
+    ["11", { ...rank(1), id: "11", editable: true }],
+    ["13", { ...rank(1), id: "13", editable: true }],
+  ]);
+  const actorRoles = new Set(["12"]);
+  const targetRoles = new Set(["11"]);
+  let calls = 0;
+  let fail = false;
+  const makeMember = (id: string, position: number, cache: Set<string>) => ({
+    id,
+    user: { bot: false },
+    guild: { ownerId: "42" },
+    manageable: true,
+    roles: {
+      cache,
+      highest: rank(position),
+      add: async (role: { id: string }) => {
+        calls++;
+        if (fail) throw new Error("fake failure");
+        cache.add(role.id);
+      },
+      remove: async (role: { id: string }) => {
+        calls++;
+        cache.delete(role.id);
+      },
+    },
+  });
+  const actor = makeMember("2", 10, actorRoles);
+  const target = makeMember("3", 2, targetRoles);
+  const guild = {
+    id: "1",
+    roles: { fetch: async (id: string) => roles.get(id) },
+    members: { fetch: async ({ user }: { user: string }) => (user === actor.id ? actor : target) },
+  } as unknown as Guild;
+  return {
+    db,
+    guild,
+    actorRoles,
+    targetRoles,
+    calls: () => calls,
+    fail: () => {
+      fail = true;
+    },
+  };
+}
+
+test("non-staff cannot alter roles or write a punishment", async () => {
+  const f = fixture();
+  f.actorRoles.clear();
+  await assert.rejects(() => new Moderation(f.db, config).punish(f.guild, "2", "3", 15), /스태프/);
+  assert.equal(f.calls(), 0);
+  assert.equal(f.db.prepare("SELECT * FROM punishment").get(), undefined);
+  f.db.close();
+});
+
+test("moderation updates Discord and uses persisted expiry after restart", async () => {
+  const f = fixture();
+  await new Moderation(f.db, config).punish(f.guild, "2", "3", 15);
+  assert.deepEqual([...f.targetRoles], ["13"]);
+  f.db.prepare("UPDATE punishment SET until=?").run("2000-01-01T00:00:00.000Z");
+  await new Moderation(f.db, config).reconcile(f.guild);
+  assert.deepEqual([...f.targetRoles], ["11"]);
+  assert.equal(f.db.prepare("SELECT * FROM punishment").get(), undefined);
+  f.db.close();
+});
+
+test("an imported or failed punishment is never replayed automatically", async () => {
+  const f = fixture();
+  f.db
+    .prepare(
+      "INSERT INTO punishment(guild,user,until,state) VALUES ('1','3',NULL,'pending_review')",
+    )
+    .run();
+  const service = new Moderation(f.db, config);
+  await service.reconcile(f.guild);
+  assert.equal(f.calls(), 0);
+  f.db.exec("DELETE FROM punishment");
+  f.fail();
+  await assert.rejects(() => service.punish(f.guild, "2", "3", null), /확인 대기/);
+  assert.equal(f.db.prepare("SELECT state FROM punishment").get()?.state, "needs_review");
+  await service.reconcile(f.guild);
+  assert.equal(f.calls(), 2);
+  f.db.close();
+});
+
+test("private channel metadata separates visibility from display and rejects another guild", () => {
+  const f = fixture();
+  const channels = new Subchannels(f.db, config);
+  assert.deepEqual(channels.list(f.guild), []);
+  assert.throws(() => channels.list({ id: "9" } as Guild), /설정된 서버/);
+  assert.equal(normalizeChannelName(" 반짝 Star "), "반짝-star");
+  assert.throws(() => normalizeChannelName("@all"), /채널|이름/);
+  const v = PermissionFlagsBits.ViewChannel;
+  assert.deepEqual(privateOverwrites("1", "7", "8"), [
+    { id: "1", type: OverwriteType.Role, deny: [v] },
+    { id: "7", type: OverwriteType.Role, allow: [v] },
+    { id: "8", type: OverwriteType.Member, allow: [v] },
+  ]);
+  f.db.close();
+});
+
+test("staff approval creates the channel private in the initial request; duplicate approval cannot create another", async () => {
+  const f = fixture();
+  const all = new Map();
+  const applicants = new Set(["11"]);
+  const staff = new Set(["12"]);
+  const calls: unknown[] = [];
+  const permissions = { has: () => true };
+  const effectiveView = { has: () => true };
+  const noView = { has: () => false };
+  all.set("9", { id: "9", type: ChannelType.GuildCategory });
+  const guild = {
+    id: "1",
+    channels: {
+      fetch: async (id?: string) => (id ? all.get(id) : all),
+      create: async (options: { permissionOverwrites: unknown[] }) => {
+        calls.push(options.permissionOverwrites);
+        const channel = {
+          id: "10",
+          type: ChannelType.GuildText,
+          parentId: "9",
+          permissionOverwrites: {
+            cache: Object.assign(
+              new Map([
+                ["1", { id: "1", deny: effectiveView, allow: noView }],
+                ["7", { id: "7", deny: noView, allow: effectiveView }],
+              ]),
+              {
+                some: (pred: (rule: { id: string; allow: { has(): boolean } }) => boolean) =>
+                  [{ id: "7", allow: effectiveView }].some(pred),
+              },
+            ),
+          },
+        };
+        all.set("10", channel);
+        return channel;
+      },
+    },
+    roles: {
+      create: async () => ({ id: "7", editable: true }),
+      delete: async () => undefined,
+    },
+    members: {
+      fetchMe: async () => ({ id: "8", permissions }),
+      fetch: async ({ user }: { user: string }) => ({
+        permissions,
+        roles: { cache: user === "2" ? staff : applicants },
+      }),
+    },
+  } as unknown as Guild;
+  Object.assign(all, { some: (pred: (x: unknown) => boolean) => [...all.values()].some(pred) });
+  const service = new Subchannels(f.db, { ...config, subchannelCategoryId: "9" });
+  const item = await service.request(guild, "3", "Lab", "Lab topic");
+  await assert.rejects(() => service.decide(guild, "3", item.id, true), /스태프/);
+  assert.equal(calls.length, 0);
+  assert.deepEqual(service.list(guild), []);
+  await service.decide(guild, "2", item.id, true);
+  await assert.rejects(() => service.decide(guild, "2", item.id, true), /이미 처리/);
+  assert.deepEqual(calls, [privateOverwrites("1", "7", "8")]);
+  assert.deepEqual(
+    service.list(guild).map((x) => ({ ...x })),
+    [{ name: "lab", topic: "Lab topic" }],
+  );
+  f.db.close();
+});

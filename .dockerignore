@@ -1,0 +1,13 @@
+.git
+.github
+docs
+node_modules
+dist
+coverage
+.local
+data
+backups
+.env
+.env.*
+bot.txt
+**/*.sqlite*
