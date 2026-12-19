@@ -19,6 +19,7 @@ import {
   welcomeMessage,
 } from "./features/community.js";
 import { handleMemo, MemoService, memoCommand } from "./features/memo.js";
+import { handleMemoHistoryButton } from "./features/memo-history.js";
 import { handlePowder, powderCommand } from "./features/powder.js";
 import { presenceDelayMs, selectPresence } from "./features/presence.js";
 import {
@@ -212,7 +213,10 @@ export async function runBot(token: string, config: Config) {
       if (!interaction.isChatInputCommand() && !interaction.isButton()) return;
       try {
         if (await handleGuildInteraction(interaction, db, config)) return;
-        if (!interaction.isChatInputCommand()) return;
+        if (interaction.isButton()) {
+          await handleMemoHistoryButton(interaction, memos, config);
+          return;
+        }
         if (interaction.commandName === "id") await handlePowder(interaction);
         else if (interaction.commandName === "memo") await handleMemo(interaction, memos, config);
         else await handleCommunity(interaction, community);
