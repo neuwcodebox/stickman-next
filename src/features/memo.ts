@@ -9,6 +9,7 @@ import {
 import type { Config } from "../config.js";
 import { transaction } from "../store.js";
 import { memoCard } from "./memo-card.js";
+import { startMemoHistory } from "./memo-history.js";
 
 interface MemoRow {
   revision: number;
@@ -43,6 +44,22 @@ export class MemoService {
     );
   }
 
+  history(title: string, through: number, limit: number, offset: number) {
+    return this.db
+      .prepare(`SELECT revision, deleted, updated_at FROM memo_revision
+      WHERE guild=? AND title=? AND revision<=? ORDER BY revision DESC LIMIT ? OFFSET ?`)
+      .all(this.guild, title, through, limit + 1, offset) as Omit<MemoRow, "body">[];
+  }
+
+  previousRevision(title: string, revision: number) {
+    return revisionOf(
+      this.db
+        .prepare(`SELECT * FROM memo_revision
+        WHERE guild=? AND title=? AND revision<? ORDER BY revision DESC LIMIT 1`)
+        .get(this.guild, title, revision),
+    );
+  }
+
   resolve(
     title: string,
   ): { kind: "found"; title: string; row: MemoRow } | { kind: "missing" | "cycle" } {
@@ -62,9 +79,16 @@ export class MemoService {
     body: string,
     mode: "set" | "append" | "append-line" | "delete" | "restore",
     from?: number,
+    expected?: Pick<MemoRow, "revision" | "deleted">,
   ) {
     const written = transaction(this.db, () => {
       const current = this.current(title);
+      if (
+        expected &&
+        (!current || current.revision !== expected.revision || current.deleted !== expected.deleted)
+      ) {
+        return null;
+      }
       let deleted = 0;
       switch (mode) {
         case "append":
@@ -163,9 +187,9 @@ for (const [name, desc] of [
       ),
   );
 }
-for (const [name, desc, required] of [
-  ["revision", "리비전 원문 받기", true],
-  ["restore", "이전 또는 지정 리비전 복구", false],
+for (const [name, desc] of [
+  ["revision", "수정 이력 보기 또는 지정 리비전 원문 받기"],
+  ["restore", "이전 또는 지정 리비전 복구"],
 ] as const) {
   builder.addSubcommand((s) =>
     s
@@ -174,9 +198,7 @@ for (const [name, desc, required] of [
       .addStringOption((o) =>
         o.setName("title").setDescription("메모 제목").setRequired(true).setMaxLength(120),
       )
-      .addIntegerOption((o) =>
-        o.setName("number").setDescription("리비전 번호").setMinValue(0).setRequired(required),
-      ),
+      .addIntegerOption((o) => o.setName("number").setDescription("리비전 번호").setMinValue(0)),
   );
 }
 builder.addSubcommand((s) =>
@@ -298,6 +320,15 @@ export async function handleMemo(
   if (!interaction.guild) return;
   const guild = interaction.guild;
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  if ("title" in input && input.action === "revision" && input.revision === undefined) {
+    const name = input.title.trim();
+    if (!name || name.length > 120 || /[\r\n]/.test(name)) {
+      await interaction.editReply("올바른 메모 제목을 입력해주세요.");
+    } else {
+      await interaction.editReply(startMemoHistory(service, guild.id, interaction.user.id, name));
+    }
+    return;
+  }
   const reply = await memoReply(
     input,
     interaction.user,
