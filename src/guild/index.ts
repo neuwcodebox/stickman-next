@@ -116,6 +116,7 @@ export const guildCommands = builders.map((command) => command.toJSON());
 
 const messageOptions = { allowedMentions: { parse: [] as [] } };
 const services = new WeakMap<DatabaseSync, { moderation: Moderation; subchannels: Subchannels }>();
+const restoring = new WeakMap<DatabaseSync, Promise<{ name: string; topic: string }[]>>();
 
 export function additionalMemberIds(text: string | null): string[] {
   if (!text?.trim()) return [];
@@ -136,6 +137,16 @@ function getServices(db: DatabaseSync, config: Config) {
   const pair = { moderation: new Moderation(db, config), subchannels: new Subchannels(db, config) };
   services.set(db, pair);
   return pair;
+}
+
+export function restoreLegacySubchannels(guild: Guild, db: DatabaseSync, config: Config) {
+  const inProgress = restoring.get(db);
+  if (inProgress) return inProgress;
+  const pending = getServices(db, config)
+    .subchannels.restoreLegacy(guild)
+    .finally(() => restoring.delete(db));
+  restoring.set(db, pending);
+  return pending;
 }
 
 export async function punishSpam(
@@ -312,10 +323,11 @@ export async function handleGuildInteraction(
         }
         result = entries || "확인이 필요한 기록이 없습니다.";
       } else if (action === "list") {
-        const list = subchannels
-          .list(guild)
-          .map(({ name, topic }) => `${name}: ${topic}`)
-          .join("\n");
+        const listedOnly = await restoreLegacySubchannels(guild, db, config);
+        const list = [
+          ...subchannels.list(guild).map(({ name, topic }) => `${name}: ${topic}`),
+          ...listedOnly.map(({ name, topic }) => `${name}: ${topic} · 참가 역할 권한 확인 필요`),
+        ].join("\n");
         if (list.length > 1800) {
           await interaction.editReply({
             content: "서브채널 목록",
@@ -362,6 +374,7 @@ export async function handleGuildInteraction(
           interaction.options.getRole("role", true).id,
         );
       } else {
+        await restoreLegacySubchannels(guild, db, config);
         result = await subchannels.membership(
           guild,
           user,

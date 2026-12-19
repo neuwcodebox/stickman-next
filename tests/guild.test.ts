@@ -21,7 +21,7 @@ const config: Config = {
   punishRoleId: "13",
 };
 
-function fixture() {
+function fixture(permissions: { legacyRole?: bigint; everyone?: bigint } = {}) {
   const db = new DatabaseSync(":memory:");
   db.exec(
     "CREATE TABLE punishment (guild TEXT, user TEXT, until TEXT, state TEXT, legacy_raw TEXT, count INTEGER DEFAULT 0, PRIMARY KEY (guild,user))",
@@ -42,7 +42,7 @@ function fixture() {
         id: "14",
         name: "Sub-room",
         editable: true,
-        permissions: { bitfield: 0n },
+        permissions: { bitfield: permissions.legacyRole ?? 0n },
         delete: async () => {
           deletedRoles.push("14");
         },
@@ -108,7 +108,10 @@ function fixture() {
   ]);
   const guild = {
     id: "1",
-    roles: { fetch: async (id?: string) => (id ? roles.get(id) : roles) },
+    roles: {
+      everyone: { permissions: { bitfield: permissions.everyone ?? 0n } },
+      fetch: async (id?: string) => (id ? roles.get(id) : roles),
+    },
     members: {
       fetch: async ({ user }: { user: string }) => (user === actor.id ? actor : target),
       fetchMe: async () => ({ id: "15", permissions: { has: () => true } }),
@@ -464,5 +467,60 @@ test("automatic spam penalties never shorten a staff suspension", async () => {
     } finally {
       f.db.close();
     }
+  }
+});
+
+test("legacy roles with baseline everyone permissions are connected automatically and idempotently", async () => {
+  const baseline = PermissionFlagsBits.ViewChannel | PermissionFlagsBits.SendMessages;
+  const f = fixture({ legacyRole: baseline, everyone: baseline });
+  try {
+    const settings = { ...config, subchannelCategoryId: "9" };
+    const service = new Subchannels(f.db, settings);
+    assert.deepEqual(service.list(f.guild), []);
+    assert.deepEqual(await service.restoreLegacy(f.guild), []);
+    assert.equal(service.list(f.guild)[0]?.name, "room");
+    assert.deepEqual(await service.restoreLegacy(f.guild), []);
+    assert.equal(service.list(f.guild).length, 1);
+    assert.equal(f.calls(), 0);
+  } finally {
+    f.db.close();
+  }
+});
+
+test("list shows an existing channel but never binds a role that grants unrelated powers", async () => {
+  const f = fixture({ legacyRole: PermissionFlagsBits.ManageGuild });
+  try {
+    const replies: string[] = [];
+    const interaction = {
+      guild: f.guild,
+      user: { id: "3" },
+      commandName: "subchannel",
+      isButton: () => false,
+      options: { getSubcommand: () => "list" },
+      deferReply: async () => undefined,
+      editReply: async (reply: { content: string }) => {
+        replies.push(reply.content);
+      },
+    } as unknown as ChatInputCommandInteraction;
+    const settings = { ...config, subchannelCategoryId: "9" };
+    assert.equal(await handleGuildInteraction(interaction, f.db, settings), true);
+    assert.match(replies[0] ?? "", /room.*권한 확인 필요/);
+    assert.equal(new Subchannels(f.db, settings).list(f.guild).length, 0);
+    assert.equal(f.calls(), 0);
+  } finally {
+    f.db.close();
+  }
+});
+
+test("legacy discovery only lists roles that still carry restrictions on another channel", async () => {
+  const f = fixture();
+  try {
+    f.addDenyOnlyOverwrite();
+    const service = new Subchannels(f.db, { ...config, subchannelCategoryId: "9" });
+    assert.deepEqual(await service.restoreLegacy(f.guild), [{ name: "room", topic: "기존 채널" }]);
+    assert.deepEqual(service.list(f.guild), []);
+    assert.equal(f.calls(), 0);
+  } finally {
+    f.db.close();
   }
 });
