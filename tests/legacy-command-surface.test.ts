@@ -60,3 +60,16 @@ test("the registered slash schema retains every in-Discord legacy action", () =>
     false,
   );
 });
+
+test("only commands with a legacy action are published, with no manual adoption commands", () => {
+  const actual = commands.flatMap((command) => {
+    const subs = (command.options ?? []).filter(
+      (option) => option.type === ApplicationCommandOptionType.Subcommand,
+    );
+    return subs.length ? subs.map((sub) => `${command.name} ${sub.name}`) : [command.name];
+  });
+  assert.deepEqual(
+    [...actual].sort(),
+    [...new Set([...Object.values(legacyRoutes), "memo set"])].sort(),
+  );
+});

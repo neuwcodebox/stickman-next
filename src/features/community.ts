@@ -137,7 +137,6 @@ export const communityCommands = [
   new SlashCommandBuilder()
     .setName("presence")
     .setDescription("봇 상태 문구 관리")
-    .addSubcommand((s) => s.setName("list").setDescription("상태 문구 목록"))
     .addSubcommand((s) =>
       s
         .setName("add")
@@ -229,26 +228,17 @@ export async function handleCommunity(
         break;
       }
       const action = interaction.options.getSubcommand();
-      if (action === "list") {
-        const lines = store.presence().join("\n");
-        if (lines.length > 1950) {
-          await interaction.editReply({
-            files: [{ attachment: Buffer.from(lines), name: "presence.txt" }],
-          });
-        } else
-          await interaction.editReply({
-            content: lines || "등록한 문구가 없어요.",
-            allowedMentions: { parse: [] },
-          });
-      } else {
-        const word = interaction.options.getString("text", true).trim();
-        if (!word) await interaction.editReply("비어 있지 않은 상태 문구를 입력해주세요.");
-        else {
-          store.setPresence(word, action === "add");
-          await interaction.editReply(
-            action === "add" ? "상태 문구를 추가했어요." : "상태 문구를 제거했어요.",
-          );
-        }
+      if (action !== "add" && action !== "remove") {
+        await interaction.editReply("지원하지 않는 상태 명령입니다.");
+        break;
+      }
+      const word = interaction.options.getString("text", true).trim();
+      if (!word) await interaction.editReply("비어 있지 않은 상태 문구를 입력해주세요.");
+      else {
+        store.setPresence(word, action === "add");
+        await interaction.editReply(
+          action === "add" ? "상태 문구를 추가했어요." : "상태 문구를 제거했어요.",
+        );
       }
       break;
     }
