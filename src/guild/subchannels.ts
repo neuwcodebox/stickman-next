@@ -491,14 +491,14 @@ export class Subchannels {
     )
       return false;
     for (const candidate of candidates) {
-      if (!candidate || candidate.id === channelId || !("permissionOverwrites" in candidate))
-        continue;
+      if (!candidate || !("permissionOverwrites" in candidate)) continue;
       const overwrite = candidate.permissionOverwrites.cache.get(role.id);
-      if (
-        (overwrite?.allow.bitfield ?? 0n) !== 0n ||
-        (includeDenies && (overwrite?.deny.bitfield ?? 0n) !== 0n)
-      )
+      const allow = overwrite?.allow.bitfield ?? 0n;
+      if (candidate.id === channelId) {
+        if ((allow & ~view) !== 0n) return false;
+      } else if (allow !== 0n || (includeDenies && (overwrite?.deny.bitfield ?? 0n) !== 0n)) {
         return false;
+      }
     }
     return true;
   }

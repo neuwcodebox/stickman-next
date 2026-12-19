@@ -21,7 +21,9 @@ const config: Config = {
   punishRoleId: "13",
 };
 
-function fixture(permissions: { legacyRole?: bigint; everyone?: bigint } = {}) {
+function fixture(
+  permissions: { legacyRole?: bigint; everyone?: bigint; targetOverwrite?: bigint } = {},
+) {
   const db = new DatabaseSync(":memory:");
   db.exec(
     "CREATE TABLE punishment (guild TEXT, user TEXT, until TEXT, state TEXT, legacy_raw TEXT, count INTEGER DEFAULT 0, PRIMARY KEY (guild,user))",
@@ -80,10 +82,14 @@ function fixture(permissions: { legacyRole?: bigint; everyone?: bigint } = {}) {
   const actor = makeMember("2", 10, actorRoles);
   const target = makeMember("3", 2, targetRoles);
   const view = { has: (permission: bigint) => permission === PermissionFlagsBits.ViewChannel };
+  const roleView = {
+    ...view,
+    bitfield: permissions.targetOverwrite ?? PermissionFlagsBits.ViewChannel,
+  };
   const deny = { has: () => false };
   const overwrites = new Map([
     ["1", { id: "1", deny: view, allow: deny }],
-    ["14", { id: "14", deny, allow: view }],
+    ["14", { id: "14", deny, allow: roleView }],
   ]);
   const channelMap = new Map<string, object>([
     ["9", { id: "9", type: ChannelType.GuildCategory }],
@@ -519,6 +525,21 @@ test("legacy discovery only lists roles that still carry restrictions on another
     const service = new Subchannels(f.db, { ...config, subchannelCategoryId: "9" });
     assert.deepEqual(await service.restoreLegacy(f.guild), [{ name: "room", topic: "기존 채널" }]);
     assert.deepEqual(service.list(f.guild), []);
+    assert.equal(f.calls(), 0);
+  } finally {
+    f.db.close();
+  }
+});
+
+test("a target-channel moderation grant keeps the legacy channel visible but not joinable", async () => {
+  const f = fixture({
+    targetOverwrite: PermissionFlagsBits.ViewChannel | PermissionFlagsBits.ManageMessages,
+  });
+  try {
+    const service = new Subchannels(f.db, { ...config, subchannelCategoryId: "9" });
+    assert.deepEqual(await service.restoreLegacy(f.guild), [{ name: "room", topic: "기존 채널" }]);
+    assert.deepEqual(service.list(f.guild), []);
+    await assert.rejects(service.adopt(f.guild, "2", "10", "14"), /참가 역할/);
     assert.equal(f.calls(), 0);
   } finally {
     f.db.close();
