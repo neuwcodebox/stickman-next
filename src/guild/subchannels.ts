@@ -218,22 +218,72 @@ export class Subchannels {
     this.claim(guild.id, id, "pending", "rejected");
   }
 
+  membershipSuggestions(
+    guild: Guild,
+    user: string,
+    hasRole: (id: string) => boolean,
+    action: "join" | "leave",
+    input: string,
+  ): { name: string; value: string }[] {
+    this.scope(guild);
+    const categoryId = this.config.subchannelCategoryId;
+    const bot = guild.members.me;
+    if (
+      !categoryId ||
+      guild.channels.cache.get(categoryId)?.type !== ChannelType.GuildCategory ||
+      !bot?.permissions.has(PermissionFlagsBits.ManageRoles) ||
+      (action === "join" && !this.canJoin(guild.id, user, hasRole))
+    )
+      return [];
+
+    // Suggestions are a read-only hint from Discord's gateway cache. Executing the
+    // command still fetches and validates the live role and channel state.
+    const query = input.trim().toLowerCase().replace(/\s+/gu, "-");
+    const rows = this.db
+      .prepare(
+        `SELECT name,channel_id,role_id FROM subchannel
+        WHERE guild=? AND state='active' AND instr(name, ?) > 0
+        ORDER BY (instr(name, ?) = 1) DESC, name`,
+      )
+      .all(guild.id, query, query) as Pick<Entry, "name" | "channel_id" | "role_id">[];
+    const result: { name: string; value: string }[] = [];
+    for (const row of rows) {
+      if (!row.role_id || hasRole(row.role_id) !== (action === "leave")) continue;
+      const role = guild.roles.cache.get(row.role_id);
+      if (!role || role.id === guild.id || role.managed || !role.editable) continue;
+      if (action === "join") {
+        const channel = guild.channels.cache.get(row.channel_id ?? "") ?? null;
+        try {
+          const checked = this.checkedChannel(guild, channel, role.id, categoryId, bot.id);
+          if (!this.roleHasSafeScope(guild, checked.id, role, false, guild.channels.cache.values()))
+            continue;
+        } catch (error) {
+          if (!(error instanceof GuildActionError)) throw error;
+          continue;
+        }
+      }
+      result.push({ name: row.name, value: row.name });
+      if (result.length === 25) break;
+    }
+    return result;
+  }
+
+  private canJoin(guild: string, user: string, hasRole: (id: string) => boolean) {
+    return Boolean(
+      this.config.memberRoleId &&
+        hasRole(this.config.memberRoleId) &&
+        (!this.config.punishRoleId || !hasRole(this.config.punishRoleId)) &&
+        !this.db.prepare("SELECT 1 FROM punishment WHERE guild=? AND user=?").get(guild, user),
+    );
+  }
+
   async membership(guild: Guild, user: string, name: string, join: boolean) {
     return withMemberLock(guild.id, user, async () => {
       const category = await this.category(guild);
       const item = this.lookup(guild, name);
       const actor = await fetchMember(guild, user);
       const bot = await requireBotPermissions(guild, false);
-      const suspended = this.db
-        .prepare("SELECT 1 FROM punishment WHERE guild=? AND user=?")
-        .get(guild.id, user);
-      if (
-        join &&
-        (suspended ||
-          !this.config.memberRoleId ||
-          !actor.roles.cache.has(this.config.memberRoleId) ||
-          (this.config.punishRoleId && actor.roles.cache.has(this.config.punishRoleId)))
-      ) {
+      if (join && !this.canJoin(guild.id, user, (id) => actor.roles.cache.has(id))) {
         throw new GuildActionError("정지되지 않은 회원만 참여할 수 있습니다.");
       }
       const role = await manageableRole(guild, item.role_id ?? undefined);
