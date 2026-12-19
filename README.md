@@ -27,7 +27,11 @@ npm start
 | 운영 | `/welcome`, `/punish`, `/release`, `/presence` |
 | 서브채널 | `/subchannel request`, `list`, `join`, `leave`, `close`, `adopt`, `review` |
 
-명령은 Discord 슬래시 메뉴에서 실행한다. 기존 채널과 역할은 `/subchannel adopt`로 연결할 수 있다. 메모 원문은 `/memo raw`로 받을 수 있으며, 카드에 표시할 수 없는 긴 메모는 원문을 함께 첨부한다. 메모 속 코드는 실행하지 않는다. 자동 제재와 옛 앱 실행 링크는 현재 제공하지 않는다.
+명령은 Discord 슬래시 메뉴에서 실행한다. 기존 서브채널은 `/subchannel adopt-legacy`로 연결 대상을 먼저 확인하고 `apply:true`로 연결한다. 동명이거나 권한이 다른 채널은 개별 `/subchannel adopt`로 확인한다. 승인 채널을 지정하지 않아도 스태프가 `/subchannel pending`과 `/subchannel decide`로 신청을 처리한다.
+
+메모는 원문의 제목·필드·이미지·푸터를 카드로 표시하며 `/memo raw`에서 원문을 내려받을 수 있다. 메모 속 코드는 실행하지 않는다. 작품 카드에는 미리보기와 다운로드, Powder Toy 앱에 넘길 `ptsave:<ID>` 인자가 표시된다.
+
+자동 제재는 기본 꺼짐이다. 원래 인증·조용 채널과 스태프·회원·정지 역할을 확인하고 `DISCORD_AUTO_MODERATION=on`과 `DISCORD_QUIET_CHANNEL_ID`를 설정하면 짧은 시간의 반복 발언을 감지해 기간제 정지한다. 스태프와 서버 관리자에게는 적용하지 않는다.
 
 ## 문서
 

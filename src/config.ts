@@ -7,6 +7,7 @@ export interface Config {
   staffRoleId?: string;
   memberRoleId?: string;
   punishRoleId?: string;
+  autoModeration?: { quietChannelId: string };
   subchannelCategoryId?: string;
   subchannelApprovalChannelId?: string;
   worksChannelId?: string;
@@ -38,7 +39,21 @@ export function loadConfig(env = process.env): Config {
   if (verificationUrl && new URL(verificationUrl).protocol !== "https:") {
     throw new Error("DISCORD_VERIFICATION_URL must use HTTPS.");
   }
+  const spamMode = env.DISCORD_AUTO_MODERATION;
+  if (spamMode && spamMode !== "off" && spamMode !== "on")
+    throw new Error("DISCORD_AUTO_MODERATION must be on or off.");
+  const quietChannelId = id("DISCORD_QUIET_CHANNEL_ID");
+  if (
+    spamMode === "on" &&
+    (!quietChannelId ||
+      !id("DISCORD_VERIFICATION_CHANNEL_ID") ||
+      !id("DISCORD_STAFF_ROLE_ID") ||
+      !id("DISCORD_MEMBER_ROLE_ID") ||
+      !id("DISCORD_PUNISH_ROLE_ID"))
+  )
+    throw new Error("Automatic moderation requires the exempt channels and moderation roles.");
   return {
+    autoModeration: spamMode === "on" && quietChannelId ? { quietChannelId } : undefined,
     database: databasePath(env),
     readyFile: env.STICKMAN_READY_FILE || undefined,
     guildId,

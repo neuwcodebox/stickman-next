@@ -26,7 +26,10 @@ function fixture() {
   const roles = new Map([
     ["11", { ...rank(1), id: "11", editable: true }],
     ["13", { ...rank(1), id: "13", editable: true }],
-    ["14", { ...rank(1), id: "14", editable: true, permissions: { bitfield: 0n } }],
+    [
+      "14",
+      { ...rank(1), id: "14", name: "Sub-room", editable: true, permissions: { bitfield: 0n } },
+    ],
   ]);
   const actorRoles = new Set(["12"]);
   const targetRoles = new Set(["11"]);
@@ -37,6 +40,7 @@ function fixture() {
     user: { bot: false },
     guild: { ownerId: "42" },
     manageable: true,
+    permissions: { has: (p: bigint) => id === "2" && p === PermissionFlagsBits.ManageChannels },
     roles: {
       cache,
       highest: rank(position),
@@ -65,6 +69,8 @@ function fixture() {
       "10",
       {
         id: "10",
+        name: "room",
+        topic: "기존 채널",
         parentId: "9",
         type: ChannelType.GuildText,
         permissionOverwrites: {
@@ -77,7 +83,7 @@ function fixture() {
   ]);
   const guild = {
     id: "1",
-    roles: { fetch: async (id: string) => roles.get(id) },
+    roles: { fetch: async (id?: string) => (id ? roles.get(id) : roles) },
     members: {
       fetch: async ({ user }: { user: string }) => (user === actor.id ? actor : target),
       fetchMe: async () => ({ id: "15", permissions: { has: () => true } }),
@@ -86,7 +92,10 @@ function fixture() {
       fetch: async (id?: string) =>
         id
           ? channelMap.get(id)
-          : { some: (test: (value: unknown) => boolean) => [...channelMap.values()].some(test) },
+          : {
+              values: () => channelMap.values(),
+              some: (test: (value: unknown) => boolean) => [...channelMap.values()].some(test),
+            },
     },
   } as unknown as Guild;
   return {
@@ -237,4 +246,53 @@ test("staff approval creates the channel private in the initial request; duplica
     [{ name: "lab", topic: "Lab topic" }],
   );
   f.db.close();
+});
+
+test("automatic spam action requires enablement and never changes staff roles", async () => {
+  const f = fixture();
+  try {
+    assert.equal(await new Moderation(f.db, config).punishSpam(f.guild, "3", 10), false);
+    const moderation = new Moderation(f.db, {
+      ...config,
+      autoModeration: { quietChannelId: "99" },
+    });
+    f.targetRoles.add("12");
+    assert.equal(await moderation.punishSpam(f.guild, "3", 10), false);
+    assert.equal(f.calls(), 0);
+    f.targetRoles.delete("12");
+    assert.equal(await moderation.punishSpam(f.guild, "3", 10), true);
+    assert.equal(f.targetRoles.has("13"), true);
+    assert.equal(await moderation.punishSpam(f.guild, "3", 10), false);
+  } finally {
+    f.db.close();
+  }
+});
+
+test("legacy subchannel batch previews and adopts once without modifying Discord", async () => {
+  const f = fixture();
+  const subchannels = new Subchannels(f.db, { ...config, subchannelCategoryId: "9" });
+  try {
+    assert.deepEqual(await subchannels.adoptLegacy(f.guild, "2", false), ["room: 연결 가능"]);
+    assert.deepEqual(subchannels.list(f.guild), []);
+    assert.deepEqual(await subchannels.adoptLegacy(f.guild, "2", true), ["room: 연결 완료"]);
+    assert.deepEqual(await subchannels.adoptLegacy(f.guild, "2", true), ["room: 이미 연결됨"]);
+    assert.equal(f.calls(), 0);
+    assert.equal(subchannels.list(f.guild)[0]?.name, "room");
+  } finally {
+    f.db.close();
+  }
+});
+
+test("staff can review queued requests even when there is no approval channel", async () => {
+  const f = fixture();
+  const subchannels = new Subchannels(f.db, { ...config, subchannelCategoryId: "9" });
+  try {
+    const pending = await subchannels.request(f.guild, "3", "new-room", "새 주제");
+    await assert.rejects(() => subchannels.pending(f.guild, "3"), /스태프/);
+    assert.equal((await subchannels.pending(f.guild, "2"))[0]?.id, pending.id);
+    await subchannels.decide(f.guild, "2", pending.id, false);
+    assert.deepEqual(await subchannels.pending(f.guild, "2"), []);
+  } finally {
+    f.db.close();
+  }
 });

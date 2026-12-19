@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import type { Guild, GuildMember, Role } from "discord.js";
+import { type Guild, type GuildMember, PermissionFlagsBits, type Role } from "discord.js";
 import type { Config } from "../config.js";
 import { transaction } from "../store.js";
 import {
@@ -83,16 +83,42 @@ export class Moderation {
     user: string,
     seconds: number | null,
   ): Promise<string> {
+    return this.applyPunishment(guild, user, seconds, actorId);
+  }
+
+  async punishSpam(guild: Guild, user: string, seconds: number) {
+    if (!this.config.autoModeration) return false;
+    return (await this.applyPunishment(guild, user, seconds, null)) !== "";
+  }
+
+  private applyPunishment(
+    guild: Guild,
+    user: string,
+    seconds: number | null,
+    actorId: string | null,
+  ): Promise<string> {
     return this.serial(() =>
       withMemberLock(guild.id, user, async () => {
         this.guild(guild);
-        const actor = await requireStaff(guild, actorId, this.config.staffRoleId);
+        const actor = actorId ? await requireStaff(guild, actorId, this.config.staffRoleId) : null;
         const [regular, stopped, target] = await this.roles(guild, user);
-        requireTarget(actor, target, [regular, stopped]);
+        if (actor) requireTarget(actor, target, [regular, stopped]);
+        else if (
+          !this.config.staffRoleId ||
+          target.roles.cache.has(this.config.staffRoleId) ||
+          target.id === guild.ownerId ||
+          target.user.bot ||
+          !target.manageable ||
+          target.permissions.has(PermissionFlagsBits.Administrator) ||
+          target.permissions.has(PermissionFlagsBits.ManageGuild) ||
+          target.permissions.has(PermissionFlagsBits.ManageRoles)
+        )
+          return "";
         const old = this.db
           .prepare("SELECT state FROM punishment WHERE guild=? AND user=?")
           .get(guild.id, user);
         if (old || !target.roles.cache.has(regular.id) || target.roles.cache.has(stopped.id)) {
+          if (!actor) return "";
           throw new GuildActionError(
             "현재 회원 역할과 정지 기록을 먼저 확인하세요. 기존 정지는 해제 후 다시 설정할 수 있습니다.",
           );
@@ -105,7 +131,7 @@ export class Moderation {
           .managedRoleIds(guild.id)
           .filter((id) => target.roles.cache.has(id));
         const roles = await Promise.all(memberships.map((id) => manageableRole(guild, id)));
-        requireTarget(actor, target, roles);
+        if (actor) requireTarget(actor, target, roles);
         transaction(this.db, () => {
           this.db
             .prepare("INSERT INTO punishment (guild,user,until,state) VALUES (?,?,?,'applying')")
