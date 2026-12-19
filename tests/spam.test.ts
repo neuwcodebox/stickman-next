@@ -5,29 +5,35 @@ import { SpamDetector } from "../src/guild/spam.js";
 
 const at = Date.UTC(2026, 11, 19);
 
-test("only rapid same-channel bursts hit the threshold and slow conversation resets", () => {
+test("C# JudgeService preserves gauge and escalating count after a trigger", () => {
   const spam = new SpamDetector();
   for (let i = 0; i < 6; i++) assert.equal(spam.observe("chat", "a", at + i * 500), null);
-  assert.equal(spam.observe("chat", "a", at + 3000), 5);
-  for (let i = 0; i < 30; i++) {
-    assert.equal(spam.observe("chat", i % 2 === 0 ? "a" : "b", at + 4000 + i * 500), null);
-  }
-  for (let i = 0; i < 30; i++) {
-    assert.equal(spam.observe("chat2", "a", at + i * 8000), null);
-  }
-  assert.equal(spam.observe("chat2", "a", at), null);
+  assert.deepEqual(spam.observe("chat", "a", at + 3000), { seconds: 5, count: 1 });
+  assert.deepEqual(spam.observe("chat", "a", at + 3500), { seconds: 24, count: 2 });
+  assert.equal(spam.observe("chat", "a", at + 11500), null);
+  assert.equal(spam.observe("chat", "a", at + 11500), null);
 });
 
-test("repeat penalties increase on successful moderation and reset the following week", () => {
+test("C# JudgeService shares points by user and resets both sides of conversation", () => {
   const spam = new SpamDetector();
-  spam.observe("chat", "a", at);
-  assert.equal(spam.duration("a", 5), 5);
-  spam.record("a");
-  assert.equal(spam.duration("a", 5), 20);
-  for (let i = 0; i < 80; i++) spam.record("a");
-  assert.equal(spam.duration("a", 5), 900);
-  spam.observe("chat", "a", at + 24 * 60 * 60 * 1000);
-  assert.equal(spam.duration("a", 5), 5);
+  spam.observe("one", "a", at);
+  spam.observe("two", "a", at);
+  for (let i = 1; i <= 4; i++) spam.observe(i % 2 ? "one" : "two", "a", at + i);
+  assert.deepEqual(spam.observe("one", "a", at + 5), { seconds: 5, count: 1 });
+  assert.equal(spam.observe("two", "b", at + 6), null);
+  assert.equal(spam.observe("one", "a", at + 7), null);
+});
+
+test("C# JudgeService restores active counts without limiting duration and resets once on Sunday", () => {
+  const spam = new SpamDetector();
+  spam.restore("a", 99);
+  assert.equal(spam.resetIfSunday(new Date(2026, 11, 19, 23, 59)), false);
+  for (let i = 0; i < 5; i++) spam.observe("one", "a", at + i);
+  assert.deepEqual(spam.observe("one", "a", at + 5), { seconds: 50000, count: 100 });
+  assert.equal(spam.resetIfSunday(new Date(2026, 11, 20, 0, 0)), true);
+  assert.equal(spam.resetIfSunday(new Date(2026, 11, 20, 0, 1)), false);
+  for (let i = 6; i < 10; i++) spam.observe("one", "a", at + i);
+  assert.deepEqual(spam.observe("one", "a", at + 10), { seconds: 5, count: 1 });
 });
 
 test("automatic moderation cannot turn on without guard configuration", () => {

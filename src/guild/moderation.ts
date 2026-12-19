@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import { type Guild, type GuildMember, PermissionFlagsBits, type Role } from "discord.js";
+import type { Guild, GuildMember, Role } from "discord.js";
 import type { Config } from "../config.js";
 import { transaction } from "../store.js";
 import {
@@ -10,6 +10,7 @@ import {
   requireTarget,
 } from "./access.js";
 import { withMemberLock } from "./member-lock.js";
+import type { SpamPenalty } from "./spam.js";
 import { Subchannels } from "./subchannels.js";
 
 type Punishment = { user: string; until: string | null; state: string };
@@ -86,9 +87,9 @@ export class Moderation {
     return this.applyPunishment(guild, user, seconds, actorId);
   }
 
-  async punishSpam(guild: Guild, user: string, seconds: number) {
+  async punishSpam(guild: Guild, user: string, penalty: SpamPenalty) {
     if (!this.config.autoModeration) return false;
-    return (await this.applyPunishment(guild, user, seconds, null)) !== "";
+    return (await this.applyPunishment(guild, user, penalty.seconds, null, penalty.count)) !== "";
   }
 
   private applyPunishment(
@@ -96,6 +97,7 @@ export class Moderation {
     user: string,
     seconds: number | null,
     actorId: string | null,
+    strike = 0,
   ): Promise<string> {
     return this.serial(() =>
       withMemberLock(guild.id, user, async () => {
@@ -103,30 +105,26 @@ export class Moderation {
         const actor = actorId ? await requireStaff(guild, actorId, this.config.staffRoleId) : null;
         const [regular, stopped, target] = await this.roles(guild, user);
         if (actor) requireTarget(actor, target, [regular, stopped]);
-        else if (
-          !this.config.staffRoleId ||
-          target.roles.cache.has(this.config.staffRoleId) ||
-          target.id === guild.ownerId ||
-          target.user.bot ||
-          !target.manageable ||
-          target.permissions.has(PermissionFlagsBits.Administrator) ||
-          target.permissions.has(PermissionFlagsBits.ManageGuild) ||
-          target.permissions.has(PermissionFlagsBits.ManageRoles)
-        )
+        else if (!this.config.staffRoleId || target.roles.cache.has(this.config.staffRoleId))
           return "";
         const old = this.db
           .prepare("SELECT state FROM punishment WHERE guild=? AND user=?")
           .get(guild.id, user);
+        if (seconds !== null && (!Number.isSafeInteger(seconds) || seconds <= 0))
+          throw new GuildActionError("정지 시간은 양의 정수(초)여야 합니다.");
+        const until = seconds === null ? null : new Date(Date.now() + seconds * 1000).toISOString();
+        if (!actor && old?.state === "active" && target.roles.cache.has(stopped.id)) {
+          this.db
+            .prepare("UPDATE punishment SET until=?,count=? WHERE guild=? AND user=?")
+            .run(until, strike, guild.id, user);
+          return "정지 시간을 갱신했습니다.";
+        }
         if (old || !target.roles.cache.has(regular.id) || target.roles.cache.has(stopped.id)) {
           if (!actor) return "";
           throw new GuildActionError(
             "현재 회원 역할과 정지 기록을 먼저 확인하세요. 기존 정지는 해제 후 다시 설정할 수 있습니다.",
           );
         }
-        if (seconds !== null && (!Number.isSafeInteger(seconds) || seconds <= 0)) {
-          throw new GuildActionError("정지 시간은 양의 정수(초)여야 합니다.");
-        }
-        const until = seconds === null ? null : new Date(Date.now() + seconds * 1000).toISOString();
         const memberships = this.subchannels
           .managedRoleIds(guild.id)
           .filter((id) => target.roles.cache.has(id));
@@ -134,8 +132,10 @@ export class Moderation {
         if (actor) requireTarget(actor, target, roles);
         transaction(this.db, () => {
           this.db
-            .prepare("INSERT INTO punishment (guild,user,until,state) VALUES (?,?,?,'applying')")
-            .run(guild.id, user, until);
+            .prepare(
+              "INSERT INTO punishment (guild,user,until,state,count) VALUES (?,?,?,'applying',?)",
+            )
+            .run(guild.id, user, until, strike);
           const save = this.db.prepare("INSERT INTO punishment_subchannel VALUES (?,?,?)");
           for (const role of roles) save.run(guild.id, user, role.id);
         });

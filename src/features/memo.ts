@@ -19,7 +19,11 @@ interface MemoRow {
 
 const revisionOf = (value: unknown) => value as MemoRow | undefined;
 
+type Recent = { title: string; revision: number; updated_at: string };
+
 export class MemoService {
+  private readonly recent: Recent[] = [];
+
   constructor(
     private readonly db: DatabaseSync,
     private readonly guild: string,
@@ -59,7 +63,7 @@ export class MemoService {
     mode: "set" | "append" | "append-line" | "delete" | "restore",
     from?: number,
   ) {
-    return transaction(this.db, () => {
+    const written = transaction(this.db, () => {
       const current = this.current(title);
       let deleted = 0;
       switch (mode) {
@@ -70,9 +74,10 @@ export class MemoService {
           break;
         case "delete":
           if (!current || current.deleted) return null;
-          body = current.body;
-          deleted = 1;
-          break;
+          this.db
+            .prepare("UPDATE memo SET deleted=1 WHERE guild=? AND title=?")
+            .run(this.guild, title);
+          return { title, revision: current.revision, updated_at: current.updated_at };
         case "restore": {
           if (!current) return null;
           const prior =
@@ -104,16 +109,22 @@ export class MemoService {
         ON CONFLICT(guild,title) DO UPDATE SET revision=excluded.revision, deleted=excluded.deleted,
           body=excluded.body, updated_at=excluded.updated_at`)
         .run(this.guild, title, next, deleted, body, now);
-      return next;
+      return { title, revision: next, updated_at: now };
     });
+    if (written && mode !== "delete") {
+      this.recent.push(written);
+      if (this.recent.length > 20) this.recent.shift();
+    }
+    return written?.revision ?? null;
   }
 
-  list(phrase: string, recent: boolean) {
+  list(phrase: string, recent: boolean): Recent[] {
+    if (recent) return [...this.recent];
     return this.db
       .prepare(`SELECT title, revision, updated_at FROM memo
       WHERE guild=? AND deleted=0 AND instr(title, ?) > 0
-      ORDER BY ${recent ? "updated_at DESC, title" : "title"} LIMIT 21`)
-      .all(this.guild, phrase) as { title: string; revision: number; updated_at: string }[];
+      ORDER BY title LIMIT 21`)
+      .all(this.guild, phrase) as Recent[];
   }
 }
 
@@ -199,8 +210,21 @@ export async function memoReply(
     const rows = service.list(input.query ?? "", input.action === "recent");
     const listed = rows
       .slice(0, 20)
-      .map((r) => `• ${r.title.slice(0, 65)} (rev ${r.revision})`)
+      .map((r) => {
+        const date = Date.parse(r.updated_at);
+        const time =
+          input.action === "recent" && Number.isFinite(date)
+            ? ` · <t:${Math.floor(date / 1000)}:f>`
+            : "";
+        return `• ${r.title.slice(0, 65)} (rev ${r.revision})${time}`;
+      })
       .join("\n");
+    if (listed.length > 1950) {
+      return {
+        content: "최근 수정한 메모",
+        files: [new AttachmentBuilder(Buffer.from(listed), { name: "recent-memos.txt" })],
+      };
+    }
     return {
       content: listed ? listed + (rows.length > 20 ? "\n외 더 있음" : "") : "메모가 없어요.",
     };

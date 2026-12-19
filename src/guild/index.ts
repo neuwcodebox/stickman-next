@@ -14,6 +14,7 @@ import {
 import type { Config } from "../config.js";
 import { GuildActionError, requireStaff } from "./access.js";
 import { Moderation } from "./moderation.js";
+import type { SpamPenalty } from "./spam.js";
 import { Subchannels } from "./subchannels.js";
 
 const builders = [
@@ -128,9 +129,9 @@ export async function punishSpam(
   db: DatabaseSync,
   config: Config,
   author: string,
-  seconds: number,
+  penalty: SpamPenalty,
 ) {
-  return getServices(db, config).moderation.punishSpam(guild, author, seconds);
+  return getServices(db, config).moderation.punishSpam(guild, author, penalty);
 }
 
 export async function reconcilePunishments(

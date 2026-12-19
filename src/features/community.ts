@@ -159,7 +159,6 @@ export const communityCommands = [
 export async function handleCommunity(
   interaction: ChatInputCommandInteraction,
   store: CommunityStore,
-  config: Config,
 ): Promise<boolean> {
   const say = (content: string, privateReply = true) =>
     interaction.reply({
@@ -179,12 +178,14 @@ export async function handleCommunity(
       break;
     case "profile": {
       const user = interaction.options.getUser("member") ?? interaction.user;
+      const member = await interaction.guild?.members.fetch(user.id);
       const { description, level, xp } = store.profile(user.id);
       const embed = new EmbedBuilder()
-        .setTitle(user.displayName)
-        .setThumbnail(user.displayAvatarURL())
-        .setDescription(description.slice(0, 4096) || "소개가 없어요.")
-        .addFields({ name: "레벨", value: `${level} (${xp}/1000 XP)` });
+        .setTitle(member?.displayName ?? user.displayName)
+        .setThumbnail(member?.displayAvatarURL() ?? user.displayAvatarURL())
+        .setColor(0xffe0a0)
+        .setDescription(description.slice(0, 4096) || "\u200B")
+        .addFields({ name: "Level", value: `${level} (${xp}/1000 Exp)` });
       await interaction.reply({ embeds: [embed], allowedMentions: { parse: [] } });
       break;
     }
@@ -216,12 +217,10 @@ export async function handleCommunity(
     }
     case "presence": {
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-      const member = await interaction.guild?.members.fetch({
-        user: interaction.user.id,
-        force: true,
-      });
-      const staff = config.staffRoleId && member?.roles.cache.has(config.staffRoleId);
-      if (!staff && member?.id !== interaction.guild?.ownerId) {
+      const app = await interaction.client.application.fetch();
+      const owner = app.owner;
+      const ownerId = owner && ("ownerId" in owner ? owner.ownerId : owner.id);
+      if (ownerId !== interaction.user.id) {
         await interaction.editReply("상태 문구를 관리할 권한이 없어요.");
         break;
       }

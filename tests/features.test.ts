@@ -10,6 +10,7 @@ import {
 } from "../src/features/community.js";
 import { MemoService } from "../src/features/memo.js";
 import { lookupSave, powderReply } from "../src/features/powder.js";
+import { presenceDelayMs, selectPresence } from "../src/features/presence.js";
 import { openStore } from "../src/store.js";
 
 test("legacy-style memo history, delete, restore, and isolation", (t) => {
@@ -20,9 +21,9 @@ test("legacy-style memo history, delete, restore, and isolation", (t) => {
   assert.equal(one.write("한글", "첫 줄", "set"), 0);
   assert.equal(one.write("한글", "다음 줄", "append-line"), 1);
   assert.equal(one.current("한글")?.body, "첫 줄\n다음 줄");
-  assert.equal(one.write("한글", "", "delete"), 2);
+  assert.equal(one.write("한글", "", "delete"), 1);
   assert.equal(one.resolve("한글").kind, "missing");
-  assert.equal(one.write("한글", "", "restore"), 3);
+  assert.equal(one.write("한글", "", "restore"), 2);
   assert.equal(one.revision("한글", 0)?.body, "첫 줄");
   assert.equal(one.current("한글")?.body, "첫 줄\n다음 줄");
   assert.deepEqual(other.list("", false), []);
@@ -120,4 +121,54 @@ test("legacy XP channel names only resolve unique text channels; explicit IDs wi
     "4",
   );
   assert.equal(legacyXpConfig(config, { ...works, name: "constructor" }, [works]), config);
+});
+
+test("legacy recent is ordered, retains repeated edits, and starts empty after a bot restart", (t) => {
+  const db = openStore(":memory:");
+  t.after(() => db.close());
+  const service = new MemoService(db, "1");
+  service.write("a", "0", "set");
+  service.write("a", "1", "set");
+  service.write("a", "", "delete");
+  assert.deepEqual(
+    service.list("", true).map((r) => [r.title, r.revision]),
+    [
+      ["a", 0],
+      ["a", 1],
+    ],
+  );
+  assert.deepEqual(new MemoService(db, "1").list("", true), []);
+  for (let i = 0; i < 21; i++) service.write("b", String(i), "set");
+  assert.deepEqual(
+    service.list("", true).map((r) => r.revision),
+    Array.from({ length: 20 }, (_, i) => i + 1),
+  );
+});
+
+test("legacy status chooses a random minute-to-hour delay and clears half of the time", () => {
+  const items = ["a", "b"];
+  assert.equal(
+    selectPresence(items, () => 0),
+    "a",
+  );
+  assert.equal(
+    selectPresence(items, () => 1),
+    "b",
+  );
+  assert.equal(
+    selectPresence(items, () => 2),
+    undefined,
+  );
+  assert.equal(
+    selectPresence([], () => 0),
+    undefined,
+  );
+  assert.equal(
+    presenceDelayMs(() => 0),
+    60000,
+  );
+  assert.equal(
+    presenceDelayMs((ceiling) => ceiling - 1),
+    3659000,
+  );
 });

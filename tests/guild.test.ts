@@ -251,18 +251,22 @@ test("staff approval creates the channel private in the initial request; duplica
 test("automatic spam action requires enablement and never changes staff roles", async () => {
   const f = fixture();
   try {
-    assert.equal(await new Moderation(f.db, config).punishSpam(f.guild, "3", 10), false);
+    assert.equal(
+      await new Moderation(f.db, config).punishSpam(f.guild, "3", { seconds: 10, count: 1 }),
+      false,
+    );
     const moderation = new Moderation(f.db, {
       ...config,
       autoModeration: { quietChannelId: "99" },
     });
     f.targetRoles.add("12");
-    assert.equal(await moderation.punishSpam(f.guild, "3", 10), false);
+    assert.equal(await moderation.punishSpam(f.guild, "3", { seconds: 10, count: 1 }), false);
     assert.equal(f.calls(), 0);
     f.targetRoles.delete("12");
-    assert.equal(await moderation.punishSpam(f.guild, "3", 10), true);
+    assert.equal(await moderation.punishSpam(f.guild, "3", { seconds: 10, count: 1 }), true);
     assert.equal(f.targetRoles.has("13"), true);
-    assert.equal(await moderation.punishSpam(f.guild, "3", 10), false);
+    assert.equal(await moderation.punishSpam(f.guild, "3", { seconds: 24, count: 2 }), true);
+    assert.equal(f.db.prepare("SELECT count FROM punishment WHERE user='3'").get()?.count, 2);
   } finally {
     f.db.close();
   }
