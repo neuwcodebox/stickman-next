@@ -15,13 +15,44 @@ import { Subchannels } from "./subchannels.js";
 
 type Punishment = { user: string; until: string | null; state: string };
 
+const releaseReadDelays = [5_000, 15_000, 60_000] as const;
+const transientNetworkCodes = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "EAI_AGAIN",
+  "ETIMEDOUT",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_SOCKET",
+]);
+
+function isTransientDiscordRead(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const status = "status" in error ? error.status : undefined;
+  if (typeof status === "number" && (status === 429 || (status >= 500 && status < 600)))
+    return true;
+  return [error, error.cause].some(
+    (value) =>
+      value instanceof Error &&
+      "code" in value &&
+      typeof value.code === "string" &&
+      transientNetworkCodes.has(value.code),
+  );
+}
+
 export class Moderation {
+  private readonly releaseReads = new Map<
+    string,
+    { until: string | null; failures: number; nextAttempt: number }
+  >();
   private tail = Promise.resolve();
   private readonly subchannels: Subchannels;
 
   constructor(
     private readonly db: DatabaseSync,
     private readonly config: Config,
+    private readonly now = Date.now,
   ) {
     this.subchannels = new Subchannels(db, config);
     db.exec(
@@ -196,15 +227,40 @@ export class Moderation {
           "SELECT user,until,state FROM punishment WHERE guild=? AND state IN ('active','applying','releasing')",
         )
         .all(guild.id) as Punishment[];
+      const due = rows.filter(
+        (row) =>
+          row.state === "active" && row.until !== null && Date.parse(row.until) <= this.now(),
+      );
+      const dueByUser = new Map(due.map((row) => [row.user, row.until]));
+      for (const [user, retry] of this.releaseReads) {
+        if (dueByUser.get(user) !== retry.until) this.releaseReads.delete(user);
+      }
       for (const row of rows) {
-        if (
-          row.state === "active" &&
-          (row.until === null || !(Date.parse(row.until) <= Date.now()))
-        )
-          continue;
+        if (row.state === "active" && !dueByUser.has(row.user)) continue;
+        const retry = this.releaseReads.get(row.user);
+        if (retry && retry.nextAttempt > this.now()) continue;
         await withMemberLock(guild.id, row.user, async () => {
           try {
-            const [regular, stopped, target] = await this.roles(guild, row.user);
+            let roles: Awaited<ReturnType<Moderation["roles"]>>;
+            try {
+              roles = await this.roles(guild, row.user);
+            } catch (error) {
+              // A failed read before any role change is safe to retry. Never retry an
+              // uncertain Discord role write here: its effects must be observed first.
+              const failures = retry?.failures ?? 0;
+              const delay = releaseReadDelays[failures];
+              if (row.state === "active" && delay !== undefined && isTransientDiscordRead(error)) {
+                this.releaseReads.set(row.user, {
+                  until: row.until,
+                  failures: failures + 1,
+                  nextAttempt: this.now() + delay,
+                });
+                return;
+              }
+              throw error;
+            }
+            this.releaseReads.delete(row.user);
+            const [regular, stopped, target] = roles;
             // After a crash, do not repeat a possibly-applied operation. Reconcile only observed combinations.
             if (row.state !== "active") {
               const isStopped =
@@ -275,6 +331,7 @@ export class Moderation {
   }
 
   private review(guildId: string, user: string) {
+    this.releaseReads.delete(user);
     this.state(guildId, user, "needs_review");
     console.warn("stickman moderation requires review", { guild: guildId, user });
   }

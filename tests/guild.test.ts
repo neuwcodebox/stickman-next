@@ -199,6 +199,71 @@ test("suspension revokes existing private roles and expiry restores still-valid 
   f.db.close();
 });
 
+function fixtureWithReleaseReadFailure() {
+  const f = fixture();
+  const fetch = f.guild.members.fetch.bind(f.guild.members);
+  return {
+    ...f,
+    setReadError(error?: Error) {
+      f.guild.members.fetch = error
+        ? async () => {
+            throw error;
+          }
+        : fetch;
+    },
+  };
+}
+
+test("expiry retries transient reads only after backoff and releases once roles are verified", async () => {
+  const f = fixtureWithReleaseReadFailure();
+  let now = Date.now();
+  const service = new Moderation(f.db, config, () => now);
+  await service.punish(f.guild, "2", "3", 0);
+  now += 1_000;
+  const writes = f.calls();
+  const state = () => f.db.prepare("SELECT state FROM punishment").get()?.state;
+  f.setReadError(Object.assign(new Error("temporarily unavailable"), { status: 503 }));
+  await service.reconcile(f.guild);
+  assert.equal(state(), "active");
+  assert.equal(f.calls(), writes);
+
+  f.setReadError();
+  now += 4_999;
+  await service.reconcile(f.guild);
+  assert.equal(state(), "active");
+  assert.equal(f.calls(), writes);
+
+  now++;
+  await service.reconcile(f.guild);
+  assert.equal(state(), undefined);
+  assert.deepEqual([...f.targetRoles], ["11"]);
+  await service.reconcile(f.guild);
+  assert.equal(f.calls(), writes + 2);
+});
+
+test("expiry reports permanent read failures and exhausted transient reads for review", async () => {
+  for (const status of [403, 503]) {
+    const f = fixtureWithReleaseReadFailure();
+    let now = Date.now();
+    const service = new Moderation(f.db, config, () => now);
+    await service.punish(f.guild, "2", "3", 0);
+    now += 1_000;
+    const writes = f.calls();
+    const state = () => f.db.prepare("SELECT state FROM punishment").get()?.state;
+    f.setReadError(Object.assign(new Error("role lookup failed"), { status }));
+    if (status === 503) {
+      for (const delay of [5_000, 15_000, 60_000]) {
+        await service.reconcile(f.guild);
+        assert.equal(state(), "active");
+        now += delay;
+      }
+    }
+    await service.reconcile(f.guild);
+    assert.equal(state(), "needs_review");
+    assert.equal(f.calls(), writes);
+  }
+});
+
 test("an imported or failed punishment is never replayed automatically", async () => {
   const f = fixture();
   f.db
