@@ -26,6 +26,7 @@ function fixture() {
   const roles = new Map([
     ["11", { ...rank(1), id: "11", editable: true }],
     ["13", { ...rank(1), id: "13", editable: true }],
+    ["14", { ...rank(1), id: "14", editable: true, permissions: { bitfield: 0n } }],
   ]);
   const actorRoles = new Set(["12"]);
   const targetRoles = new Set(["11"]);
@@ -44,18 +45,49 @@ function fixture() {
         if (fail) throw new Error("fake failure");
         cache.add(role.id);
       },
-      remove: async (role: { id: string }) => {
+      remove: async (role: { id: string } | string) => {
         calls++;
-        cache.delete(role.id);
+        cache.delete(typeof role === "string" ? role : role.id);
       },
     },
   });
   const actor = makeMember("2", 10, actorRoles);
   const target = makeMember("3", 2, targetRoles);
+  const view = { has: (permission: bigint) => permission === PermissionFlagsBits.ViewChannel };
+  const deny = { has: () => false };
+  const overwrites = new Map([
+    ["1", { id: "1", deny: view, allow: deny }],
+    ["14", { id: "14", deny, allow: view }],
+  ]);
+  const channelMap = new Map<string, object>([
+    ["9", { id: "9", type: ChannelType.GuildCategory }],
+    [
+      "10",
+      {
+        id: "10",
+        parentId: "9",
+        type: ChannelType.GuildText,
+        permissionOverwrites: {
+          cache: Object.assign(overwrites, {
+            some: (test: (value: unknown) => boolean) => [...overwrites.values()].some(test),
+          }),
+        },
+      },
+    ],
+  ]);
   const guild = {
     id: "1",
     roles: { fetch: async (id: string) => roles.get(id) },
-    members: { fetch: async ({ user }: { user: string }) => (user === actor.id ? actor : target) },
+    members: {
+      fetch: async ({ user }: { user: string }) => (user === actor.id ? actor : target),
+      fetchMe: async () => ({ id: "15", permissions: { has: () => true } }),
+    },
+    channels: {
+      fetch: async (id?: string) =>
+        id
+          ? channelMap.get(id)
+          : { some: (test: (value: unknown) => boolean) => [...channelMap.values()].some(test) },
+    },
   } as unknown as Guild;
   return {
     db,
@@ -86,6 +118,24 @@ test("moderation updates Discord and uses persisted expiry after restart", async
   await new Moderation(f.db, config).reconcile(f.guild);
   assert.deepEqual([...f.targetRoles], ["11"]);
   assert.equal(f.db.prepare("SELECT * FROM punishment").get(), undefined);
+  f.db.close();
+});
+
+test("suspension revokes existing private roles and expiry restores still-valid memberships", async () => {
+  const f = fixture();
+  const options = { ...config, subchannelCategoryId: "9" };
+  const moderation = new Moderation(f.db, options);
+  f.db.exec(
+    "INSERT INTO subchannel (guild,id,name,topic,requester,channel_id,role_id,state) VALUES ('1','m','room','topic','2','10','14','active')",
+  );
+  f.targetRoles.add("14");
+  await moderation.punish(f.guild, "2", "3", 15);
+  assert.deepEqual([...f.targetRoles], ["13"]);
+  assert.equal(f.db.prepare("SELECT role FROM punishment_subchannel").get()?.role, "14");
+  f.db.prepare("UPDATE punishment SET until=?").run("2000-01-01T00:00:00.000Z");
+  await new Moderation(f.db, options).reconcile(f.guild);
+  assert.deepEqual([...f.targetRoles].sort(), ["11", "14"]);
+  assert.equal(f.db.prepare("SELECT * FROM punishment_subchannel").get(), undefined);
   f.db.close();
 });
 

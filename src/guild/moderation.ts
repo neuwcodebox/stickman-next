@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { Guild, GuildMember, Role } from "discord.js";
 import type { Config } from "../config.js";
+import { transaction } from "../store.js";
 import {
   fetchMember,
   GuildActionError,
@@ -8,16 +9,24 @@ import {
   requireStaff,
   requireTarget,
 } from "./access.js";
+import { withMemberLock } from "./member-lock.js";
+import { Subchannels } from "./subchannels.js";
 
 type Punishment = { user: string; until: string | null; state: string };
 
 export class Moderation {
   private tail = Promise.resolve();
+  private readonly subchannels: Subchannels;
 
   constructor(
     private readonly db: DatabaseSync,
     private readonly config: Config,
-  ) {}
+  ) {
+    this.subchannels = new Subchannels(db, config);
+    db.exec(
+      "CREATE TABLE IF NOT EXISTS punishment_subchannel (guild TEXT NOT NULL, user TEXT NOT NULL, role TEXT NOT NULL, PRIMARY KEY (guild,user,role)) STRICT",
+    );
+  }
 
   private serial<T>(action: () => Promise<T>): Promise<T> {
     const result = this.tail.then(action);
@@ -74,56 +83,69 @@ export class Moderation {
     user: string,
     seconds: number | null,
   ): Promise<string> {
-    return this.serial(async () => {
-      this.guild(guild);
-      const actor = await requireStaff(guild, actorId, this.config.staffRoleId);
-      const [regular, stopped, target] = await this.roles(guild, user);
-      requireTarget(actor, target, [regular, stopped]);
-      const old = this.db
-        .prepare("SELECT state FROM punishment WHERE guild=? AND user=?")
-        .get(guild.id, user);
-      if (old || !target.roles.cache.has(regular.id) || target.roles.cache.has(stopped.id)) {
-        throw new GuildActionError(
-          "현재 회원 역할과 정지 기록을 먼저 확인하세요. 기존 정지는 해제 후 다시 설정할 수 있습니다.",
-        );
-      }
-      if (seconds !== null && (!Number.isSafeInteger(seconds) || seconds <= 0)) {
-        throw new GuildActionError("정지 시간은 양의 정수(초)여야 합니다.");
-      }
-      const until = seconds === null ? null : new Date(Date.now() + seconds * 1000).toISOString();
-      this.db
-        .prepare("INSERT INTO punishment (guild,user,until,state) VALUES (?,?,?,'applying')")
-        .run(guild.id, user, until);
-      await this.transition(guild, target, regular, stopped, "punish");
-      return until
-        ? `정지 완료. 해제 예정: <t:${Math.floor(Date.parse(until) / 1000)}:F>`
-        : "무기한 정지 완료.";
-    });
+    return this.serial(() =>
+      withMemberLock(guild.id, user, async () => {
+        this.guild(guild);
+        const actor = await requireStaff(guild, actorId, this.config.staffRoleId);
+        const [regular, stopped, target] = await this.roles(guild, user);
+        requireTarget(actor, target, [regular, stopped]);
+        const old = this.db
+          .prepare("SELECT state FROM punishment WHERE guild=? AND user=?")
+          .get(guild.id, user);
+        if (old || !target.roles.cache.has(regular.id) || target.roles.cache.has(stopped.id)) {
+          throw new GuildActionError(
+            "현재 회원 역할과 정지 기록을 먼저 확인하세요. 기존 정지는 해제 후 다시 설정할 수 있습니다.",
+          );
+        }
+        if (seconds !== null && (!Number.isSafeInteger(seconds) || seconds <= 0)) {
+          throw new GuildActionError("정지 시간은 양의 정수(초)여야 합니다.");
+        }
+        const until = seconds === null ? null : new Date(Date.now() + seconds * 1000).toISOString();
+        const memberships = this.subchannels
+          .managedRoleIds(guild.id)
+          .filter((id) => target.roles.cache.has(id));
+        const roles = await Promise.all(memberships.map((id) => manageableRole(guild, id)));
+        requireTarget(actor, target, roles);
+        transaction(this.db, () => {
+          this.db
+            .prepare("INSERT INTO punishment (guild,user,until,state) VALUES (?,?,?,'applying')")
+            .run(guild.id, user, until);
+          const save = this.db.prepare("INSERT INTO punishment_subchannel VALUES (?,?,?)");
+          for (const role of roles) save.run(guild.id, user, role.id);
+        });
+        await this.transition(guild, target, regular, stopped, "punish");
+        return until
+          ? `정지 완료. 해제 예정: <t:${Math.floor(Date.parse(until) / 1000)}:F>`
+          : "무기한 정지 완료.";
+      }),
+    );
   }
 
   async release(guild: Guild, actorId: string, user: string): Promise<string> {
-    return this.serial(async () => {
-      this.guild(guild);
-      const actor = await requireStaff(guild, actorId, this.config.staffRoleId);
-      const [regular, stopped, target] = await this.roles(guild, user);
-      requireTarget(actor, target, [regular, stopped]);
-      const prior = this.db
-        .prepare("SELECT state FROM punishment WHERE guild=? AND user=?")
-        .get(guild.id, user);
-      if (!prior && !target.roles.cache.has(stopped.id)) {
-        throw new GuildActionError("해제할 정지 기록이나 역할이 없습니다.");
-      }
-      if (!target.roles.cache.has(stopped.id) && !target.roles.cache.has(regular.id)) {
-        throw new GuildActionError("대상의 역할이 예상 상태와 달라 스태프 확인이 필요합니다.");
-      }
-      this.db
-        .prepare(
-          "INSERT INTO punishment (guild,user,until,state) VALUES (?,?,NULL,'releasing') ON CONFLICT (guild,user) DO UPDATE SET state='releasing'",
-        )
-        .run(guild.id, user);
-      await this.transition(guild, target, regular, stopped, "release");
-      return "정지 해제 완료.";
-    });
+    return this.serial(() =>
+      withMemberLock(guild.id, user, async () => {
+        this.guild(guild);
+        const actor = await requireStaff(guild, actorId, this.config.staffRoleId);
+        const [regular, stopped, target] = await this.roles(guild, user);
+        requireTarget(actor, target, [regular, stopped]);
+        const prior = this.db
+          .prepare("SELECT state FROM punishment WHERE guild=? AND user=?")
+          .get(guild.id, user);
+        if (!prior && !target.roles.cache.has(stopped.id)) {
+          throw new GuildActionError("해제할 정지 기록이나 역할이 없습니다.");
+        }
+        if (!target.roles.cache.has(stopped.id) && !target.roles.cache.has(regular.id)) {
+          throw new GuildActionError("대상의 역할이 예상 상태와 달라 스태프 확인이 필요합니다.");
+        }
+        this.db
+          .prepare(
+            "INSERT INTO punishment (guild,user,until,state) VALUES (?,?,NULL,'releasing') ON CONFLICT (guild,user) DO UPDATE SET state='releasing'",
+          )
+          .run(guild.id, user);
+        await this.transition(guild, target, regular, stopped, "release");
+        return "정지 해제 완료.";
+      }),
+    );
   }
 
   async reconcile(guild: Guild): Promise<void> {
@@ -140,28 +162,40 @@ export class Moderation {
           (row.until === null || !(Date.parse(row.until) <= Date.now()))
         )
           continue;
-        try {
-          const [regular, stopped, target] = await this.roles(guild, row.user);
-          // After a crash, do not repeat a possibly-applied operation. Reconcile only observed combinations.
-          if (row.state !== "active") {
-            const isStopped =
-              target.roles.cache.has(stopped.id) && !target.roles.cache.has(regular.id);
-            const isRegular =
-              target.roles.cache.has(regular.id) && !target.roles.cache.has(stopped.id);
-            if (row.state === "applying" && isStopped) this.state(guild.id, row.user, "active");
-            else if (row.state === "releasing" && isRegular) this.remove(guild.id, row.user);
-            else this.review(guild.id, row.user);
-            continue;
-          }
-          if (!target.roles.cache.has(stopped.id) || target.roles.cache.has(regular.id)) {
+        await withMemberLock(guild.id, row.user, async () => {
+          try {
+            const [regular, stopped, target] = await this.roles(guild, row.user);
+            // After a crash, do not repeat a possibly-applied operation. Reconcile only observed combinations.
+            if (row.state !== "active") {
+              const isStopped =
+                target.roles.cache.has(stopped.id) && !target.roles.cache.has(regular.id);
+              const isRegular =
+                target.roles.cache.has(regular.id) && !target.roles.cache.has(stopped.id);
+              const saved = this.savedRoles(guild.id, row.user);
+              if (
+                row.state === "applying" &&
+                isStopped &&
+                saved.every((id) => !target.roles.cache.has(id))
+              ) {
+                this.state(guild.id, row.user, "active");
+              } else if (row.state === "releasing" && isRegular) {
+                const restore = await this.subchannels.restorableRoles(guild, saved);
+                if (restore.every((role) => target.roles.cache.has(role.id)))
+                  this.remove(guild.id, row.user);
+                else this.review(guild.id, row.user);
+              } else this.review(guild.id, row.user);
+              return;
+            }
+            if (!target.roles.cache.has(stopped.id) || target.roles.cache.has(regular.id)) {
+              this.review(guild.id, row.user);
+              return;
+            }
+            this.state(guild.id, row.user, "releasing");
+            await this.transition(guild, target, regular, stopped, "release");
+          } catch {
             this.review(guild.id, row.user);
-            continue;
           }
-          this.state(guild.id, row.user, "releasing");
-          await this.transition(guild, target, regular, stopped, "release");
-        } catch {
-          this.review(guild.id, row.user);
-        }
+        });
       }
     });
   }
@@ -185,7 +219,19 @@ export class Moderation {
   }
 
   private remove(guildId: string, user: string) {
-    this.db.prepare("DELETE FROM punishment WHERE guild=? AND user=?").run(guildId, user);
+    transaction(this.db, () => {
+      this.db
+        .prepare("DELETE FROM punishment_subchannel WHERE guild=? AND user=?")
+        .run(guildId, user);
+      this.db.prepare("DELETE FROM punishment WHERE guild=? AND user=?").run(guildId, user);
+    });
+  }
+
+  private savedRoles(guildId: string, user: string) {
+    return this.db
+      .prepare("SELECT role FROM punishment_subchannel WHERE guild=? AND user=?")
+      .all(guildId, user)
+      .map((row) => String(row.role));
   }
 
   private review(guildId: string, user: string) {
@@ -202,12 +248,29 @@ export class Moderation {
   ) {
     const [remove, add] = action === "punish" ? [regular, stopped] : [stopped, regular];
     try {
+      const saved = this.savedRoles(guild.id, target.id);
+      const restored =
+        action === "release" ? await this.subchannels.restorableRoles(guild, saved) : [];
       // Revoke first, so a partial failure does not expand access.
+      if (action === "punish") {
+        for (const id of saved) {
+          if (target.roles.cache.has(id)) await target.roles.remove(id, "Stickman suspension");
+        }
+      }
       if (target.roles.cache.has(remove.id))
         await target.roles.remove(remove, "Stickman moderation");
       if (!target.roles.cache.has(add.id)) await target.roles.add(add, "Stickman moderation");
+      for (const role of restored) {
+        if (!target.roles.cache.has(role.id))
+          await target.roles.add(role, "Stickman suspension release");
+      }
       const observed = await fetchMember(guild, target.id);
-      if (observed.roles.cache.has(remove.id) || !observed.roles.cache.has(add.id))
+      if (
+        observed.roles.cache.has(remove.id) ||
+        !observed.roles.cache.has(add.id) ||
+        (action === "punish" && saved.some((id) => observed.roles.cache.has(id))) ||
+        restored.some((role) => !observed.roles.cache.has(role.id))
+      )
         throw new Error("roles not observed");
       if (action === "punish") this.state(guild.id, target.id, "active");
       else this.remove(guild.id, target.id);

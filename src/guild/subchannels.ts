@@ -17,6 +17,8 @@ import {
   requireStaff,
 } from "./access.js";
 
+import { withMemberLock } from "./member-lock.js";
+
 type Entry = {
   id: string;
   name: string;
@@ -202,31 +204,70 @@ export class Subchannels {
   }
 
   async membership(guild: Guild, user: string, name: string, join: boolean) {
+    return withMemberLock(guild.id, user, async () => {
+      const category = await this.category(guild);
+      const item = this.lookup(guild, name);
+      const actor = await fetchMember(guild, user);
+      const bot = await requireBotPermissions(guild, false);
+      const suspended = this.db
+        .prepare("SELECT 1 FROM punishment WHERE guild=? AND user=?")
+        .get(guild.id, user);
+      if (
+        join &&
+        (suspended ||
+          !this.config.memberRoleId ||
+          !actor.roles.cache.has(this.config.memberRoleId) ||
+          (this.config.punishRoleId && actor.roles.cache.has(this.config.punishRoleId)))
+      ) {
+        throw new GuildActionError("정지되지 않은 회원만 참여할 수 있습니다.");
+      }
+      const role = await manageableRole(guild, item.role_id ?? undefined);
+      if (join) {
+        const channel = await this.channel(guild, item.channel_id, role.id, category.id, bot.id);
+        await this.isolatedRole(guild, channel.id, role);
+      }
+      if (this.find(guild.id, item.id).state !== "active")
+        throw new GuildActionError("채널 변경이 진행 중입니다.");
+      if (join) await actor.roles.add(role, "Stickman subchannel join");
+      else await actor.roles.remove(role, "Stickman subchannel leave");
+      if ((await fetchMember(guild, user)).roles.cache.has(role.id) !== join) {
+        throw new GuildActionError("참가 역할을 변경했는지 확인하지 못했습니다.");
+      }
+      return join ? "참여 완료." : "탈퇴 완료.";
+    });
+  }
+
+  managedRoleIds(guildId: string): string[] {
+    return this.db
+      .prepare(
+        "SELECT role_id FROM subchannel WHERE guild=? AND role_id IS NOT NULL AND state <> 'closed'",
+      )
+      .all(guildId)
+      .map((row) => String(row.role_id));
+  }
+
+  async restorableRoles(guild: Guild, ids: string[]): Promise<Role[]> {
+    const rows = this.db
+      .prepare("SELECT role_id, channel_id FROM subchannel WHERE guild=? AND state='active'")
+      .all(guild.id)
+      .filter((row) => ids.includes(String(row.role_id)));
+    if (!rows.length) return [];
     const category = await this.category(guild);
-    const item = this.lookup(guild, name);
-    const actor = await fetchMember(guild, user);
     const bot = await requireBotPermissions(guild, false);
-    if (
-      join &&
-      (!this.config.memberRoleId ||
-        !actor.roles.cache.has(this.config.memberRoleId) ||
-        (this.config.punishRoleId && actor.roles.cache.has(this.config.punishRoleId)))
-    ) {
-      throw new GuildActionError("정지되지 않은 회원만 참여할 수 있습니다.");
-    }
-    const role = await manageableRole(guild, item.role_id ?? undefined);
-    if (join) {
-      const channel = await this.channel(guild, item.channel_id, role.id, category.id, bot.id);
+    const result: Role[] = [];
+    for (const row of rows) {
+      const role = await manageableRole(guild, String(row.role_id));
+      const channel = await this.channel(
+        guild,
+        String(row.channel_id),
+        role.id,
+        category.id,
+        bot.id,
+      );
       await this.isolatedRole(guild, channel.id, role);
+      result.push(role);
     }
-    if (this.find(guild.id, item.id).state !== "active")
-      throw new GuildActionError("채널 변경이 진행 중입니다.");
-    if (join) await actor.roles.add(role, "Stickman subchannel join");
-    else await actor.roles.remove(role, "Stickman subchannel leave");
-    if ((await fetchMember(guild, user)).roles.cache.has(role.id) !== join) {
-      throw new GuildActionError("참가 역할을 변경했는지 확인하지 못했습니다.");
-    }
-    return join ? "참여 완료." : "탈퇴 완료.";
+    return result;
   }
 
   async adopt(guild: Guild, actor: string, channelId: string, roleId: string) {
