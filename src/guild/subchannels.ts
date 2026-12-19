@@ -379,22 +379,19 @@ export class Subchannels {
 
   async close(guild: Guild, user: string, id: string) {
     const category = await this.category(guild);
-    const actor = await requireStaff(guild, user, this.config.staffRoleId);
+    await requireStaff(guild, user, this.config.staffRoleId);
     const bot = await requireBotPermissions(guild, true);
     const item = this.find(guild.id, id);
     const role = await manageableRole(guild, item.role_id ?? undefined);
-    if (
-      !actor.permissions.has(PermissionFlagsBits.ManageChannels) ||
-      (actor.id !== guild.ownerId && actor.roles.highest.comparePositionTo(role) <= 0)
-    ) {
-      throw new GuildActionError("채널과 역할을 삭제할 권한이 없습니다.");
-    }
     const channel = await this.channel(guild, item.channel_id, role.id, category.id, bot.id);
+    const legacyRole = role.name === `Sub-${item.name}`;
+    const currentRole = role.name === `stickman-${item.name}` && this.createdByBot(guild.id, id);
+    if (legacyRole) await this.isolatedRole(guild, channel.id, role);
     this.claim(guild.id, id, "active", "closing");
     try {
       await channel.delete("Confirmed Stickman subchannel closure");
-      // Existing roles may be shared by other resources; never delete an adopted role.
-      if (role.name === `stickman-${item.name}` && this.createdByBot(guild.id, id)) {
+      // Use the original channel-to-role contract only after verifying it has no other use.
+      if (legacyRole || currentRole) {
         await role.delete("Confirmed Stickman subchannel closure");
       }
       this.claim(guild.id, id, "closing", "closed");

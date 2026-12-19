@@ -242,8 +242,9 @@ export async function handleGuildInteraction(
             : interaction.channel;
           if (approval?.isSendable()) {
             try {
+              const staff = config.staffRoleId;
               await approval.send({
-                content: `서브채널 신청: **${item.name}**\n신청자: <@${user}>\n${item.topic}`,
+                content: `${staff ? `<@&${staff}> ` : ""}서브채널 신청: **${item.name}**\n신청자: <@${user}>\n${item.topic}`,
                 components: [
                   new ActionRowBuilder<ButtonBuilder>().addComponents(
                     new ButtonBuilder()
@@ -256,7 +257,7 @@ export async function handleGuildInteraction(
                       .setStyle(ButtonStyle.Danger),
                   ),
                 ],
-                ...messageOptions,
+                allowedMentions: { parse: [], roles: staff ? [staff] : [] },
               });
             } catch {
               // Staff can still decide from the in-guild queue.

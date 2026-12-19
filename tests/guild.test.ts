@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { ChannelType, type Guild, OverwriteType, PermissionFlagsBits } from "discord.js";
+import {
+  ChannelType,
+  type ChatInputCommandInteraction,
+  type Guild,
+  OverwriteType,
+  PermissionFlagsBits,
+} from "discord.js";
 import type { Config } from "../src/config.js";
-import { additionalMemberIds } from "../src/guild/index.js";
+import { additionalMemberIds, handleGuildInteraction } from "../src/guild/index.js";
 import { Moderation } from "../src/guild/moderation.js";
 import { normalizeChannelName, privateOverwrites, Subchannels } from "../src/guild/subchannels.js";
 
@@ -320,6 +326,50 @@ test("legacy staff can replace the end time of an already suspended member", asy
     assert.equal(state?.until, null);
     assert.equal(state?.state, "active");
     assert.equal(f.calls(), operations);
+  } finally {
+    f.db.close();
+  }
+});
+
+test("a legacy member's slash subchannel request stays in the original approval channel", async () => {
+  const f = fixture();
+  try {
+    const published: Array<{
+      allowedMentions: { roles: string[] };
+      content: string;
+      components: unknown[];
+    }> = [];
+    const replies: string[] = [];
+    const request = {
+      guild: f.guild,
+      user: { id: "3" },
+      commandName: "subchannel",
+      isButton: () => false,
+      options: {
+        getSubcommand: () => "request",
+        getString: (name: string) => (name === "name" ? "testing" : "Topic @everyone"),
+      },
+      channel: {
+        id: "123456789012345678",
+        isSendable: () => true,
+        send: async (payload: (typeof published)[number]) => {
+          published.push(payload);
+        },
+      },
+      deferReply: async () => undefined,
+      editReply: async (payload: { content: string }) => {
+        replies.push(payload.content);
+      },
+    } as unknown as ChatInputCommandInteraction;
+    const settings = { ...config, subchannelCategoryId: "9" };
+    assert.equal(await handleGuildInteraction(request, f.db, settings), true);
+    assert.deepEqual(published[0]?.allowedMentions.roles, ["12"]);
+    assert.match(published[0]?.content ?? "", /<@&12>.*testing/);
+    assert.match(
+      JSON.stringify(published[0]?.components),
+      /sticksub:approve:[^"]+:123456789012345678/,
+    );
+    assert.match(replies[0] ?? "", /승인 후/);
   } finally {
     f.db.close();
   }

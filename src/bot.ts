@@ -159,7 +159,7 @@ export async function runBot(token: string, config: Config) {
     if (config.readyFile) heartbeat = setInterval(updateHeartbeat, 10_000);
     reconcile();
     updatePresence();
-    tick = setInterval(reconcile, 5000);
+    tick = setInterval(reconcile, 1000);
   });
 
   client.on(Events.GuildMemberAdd, (member) =>
