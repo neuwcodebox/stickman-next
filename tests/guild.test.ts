@@ -56,7 +56,6 @@ function fixture(
   const targetPermissions = new Set<bigint>();
   let calls = 0;
   let fail = false;
-  let readError: Error | undefined;
   const makeMember = (id: string, position: number, cache: Set<string>) => ({
     id,
     user: { bot: false },
@@ -120,10 +119,7 @@ function fixture(
       fetch: async (id?: string) => (id ? roles.get(id) : roles),
     },
     members: {
-      fetch: async ({ user }: { user: string }) => {
-        if (user === target.id && readError) throw readError;
-        return user === actor.id ? actor : target;
-      },
+      fetch: async ({ user }: { user: string }) => (user === actor.id ? actor : target),
       fetchMe: async () => ({ id: "15", permissions: { has: () => true } }),
     },
     channels: {
@@ -159,9 +155,6 @@ function fixture(
       });
     },
     calls: () => calls,
-    setReadError: (error?: Error) => {
-      readError = error;
-    },
     fail: () => {
       fail = true;
     },
@@ -206,8 +199,23 @@ test("suspension revokes existing private roles and expiry restores still-valid 
   f.db.close();
 });
 
-test("expiry retries transient reads only after backoff and releases once roles are verified", async () => {
+function fixtureWithReleaseReadFailure() {
   const f = fixture();
+  const fetch = f.guild.members.fetch.bind(f.guild.members);
+  return {
+    ...f,
+    setReadError(error?: Error) {
+      f.guild.members.fetch = error
+        ? async () => {
+            throw error;
+          }
+        : fetch;
+    },
+  };
+}
+
+test("expiry retries transient reads only after backoff and releases once roles are verified", async () => {
+  const f = fixtureWithReleaseReadFailure();
   let now = Date.now();
   const service = new Moderation(f.db, config, () => now);
   await service.punish(f.guild, "2", "3", 0);
@@ -235,7 +243,7 @@ test("expiry retries transient reads only after backoff and releases once roles 
 
 test("expiry reports permanent read failures and exhausted transient reads for review", async () => {
   for (const status of [403, 503]) {
-    const f = fixture();
+    const f = fixtureWithReleaseReadFailure();
     let now = Date.now();
     const service = new Moderation(f.db, config, () => now);
     await service.punish(f.guild, "2", "3", 0);
