@@ -2,6 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import {
   ActionRowBuilder,
   AttachmentBuilder,
+  type AutocompleteInteraction,
   ButtonBuilder,
   type ButtonInteraction,
   ButtonStyle,
@@ -11,9 +12,10 @@ import {
   SlashCommandBuilder,
 } from "discord.js";
 import type { Config } from "../config.js";
-import { fetchMember, GuildActionError, requireStaff } from "./access.js";
+import { GuildActionError, requireStaff } from "./access.js";
 import { Moderation } from "./moderation.js";
 import type { SpamPenalty } from "./spam.js";
+import { decideSubchannel, requestSubchannel } from "./subchannel-approval.js";
 import { Subchannels } from "./subchannels.js";
 
 const builders = [
@@ -60,13 +62,17 @@ const builders = [
       s
         .setName("join")
         .setDescription("선택한 채널에 참여합니다")
-        .addStringOption((o) => o.setName("name").setDescription("채널명").setRequired(true)),
+        .addStringOption((o) =>
+          o.setName("name").setDescription("채널명").setRequired(true).setAutocomplete(true),
+        ),
     )
     .addSubcommand((s) =>
       s
         .setName("leave")
         .setDescription("선택한 채널에서 나갑니다")
-        .addStringOption((o) => o.setName("name").setDescription("채널명").setRequired(true)),
+        .addStringOption((o) =>
+          o.setName("name").setDescription("채널명").setRequired(true).setAutocomplete(true),
+        ),
     )
     .addSubcommand((s) =>
       s
@@ -133,6 +139,29 @@ export async function reconcilePunishments(
   await getServices(db, config).moderation.reconcile(guild);
 }
 
+export async function handleGuildAutocomplete(
+  interaction: AutocompleteInteraction,
+  db: DatabaseSync,
+  config: Config,
+) {
+  const { guild, guildId, member } = interaction;
+  if (guildId !== config.guildId || interaction.commandName !== "subchannel") return;
+  const action = interaction.options.getSubcommand();
+  const focused = interaction.options.getFocused(true);
+  if (!guild || !member || (action !== "join" && action !== "leave") || focused.name !== "name") {
+    await interaction.respond([]);
+    return;
+  }
+  const roles = member.roles;
+  const hasRole = Array.isArray(roles)
+    ? (id: string) => roles.includes(id)
+    : (id: string) => roles.cache.has(id);
+  const { subchannels } = getServices(db, config);
+  await interaction.respond(
+    subchannels.membershipSuggestions(guild, interaction.user.id, hasRole, action, focused.value),
+  );
+}
+
 export async function handleGuildInteraction(
   interaction: ChatInputCommandInteraction | ButtonInteraction,
   db: DatabaseSync,
@@ -168,7 +197,9 @@ export async function handleGuildInteraction(
         (action === "approve" || action === "reject") &&
         interaction.channelId === (target || config.subchannelApprovalChannelId)
       ) {
-        result = await subchannels.decide(guild, user, id, action === "approve");
+        result = await decideSubchannel(interaction, guild, subchannels, id, action === "approve");
+        await interaction.editReply({ content: result, ...messageOptions });
+        return true;
       } else {
         throw new GuildActionError("이 채널에서 승인할 수 없습니다.");
       }
@@ -197,52 +228,7 @@ export async function handleGuildInteraction(
     } else {
       const action = interaction.options.getSubcommand();
       if (action === "request") {
-        const applicant = await fetchMember(guild, user);
-        const item = await subchannels.request(
-          guild,
-          user,
-          interaction.options.getString("name", true),
-          interaction.options.getString("topic", true),
-        );
-        if (config.staffRoleId && applicant.roles.cache.has(config.staffRoleId)) {
-          try {
-            result = await subchannels.decide(guild, user, item.id, true);
-          } catch (error) {
-            await subchannels.abandonUnpublished(guild, item.id).catch(() => undefined);
-            throw error;
-          }
-        } else {
-          const configured = config.subchannelApprovalChannelId;
-          try {
-            const approval = configured
-              ? await guild.channels.fetch(configured, { force: true })
-              : interaction.channel;
-            if (!approval?.isSendable()) throw new Error("Approval channel is not writable.");
-            const staff = config.staffRoleId;
-            await approval.send({
-              content: `${staff ? `<@&${staff}> ` : ""}서브채널 신청: **${item.name}**\n신청자: <@${user}>\n${item.topic}`,
-              components: [
-                new ActionRowBuilder<ButtonBuilder>().addComponents(
-                  new ButtonBuilder()
-                    .setCustomId(`sticksub:approve:${item.id}:${approval.id}`)
-                    .setLabel("승인")
-                    .setStyle(ButtonStyle.Success),
-                  new ButtonBuilder()
-                    .setCustomId(`sticksub:reject:${item.id}:${approval.id}`)
-                    .setLabel("거절")
-                    .setStyle(ButtonStyle.Danger),
-                ),
-              ],
-              allowedMentions: { parse: [], roles: staff ? [staff] : [] },
-            });
-          } catch {
-            await subchannels.abandonUnpublished(guild, item.id);
-            throw new GuildActionError(
-              "승인 요청을 보낼 수 없어요. 메시지를 보낼 수 있는 채널에서 다시 신청하세요.",
-            );
-          }
-          result = "신청을 보냈습니다. 스태프 승인 후 참여할 수 있습니다.";
-        }
+        result = await requestSubchannel(interaction, guild, config, subchannels);
       } else if (action === "list") {
         const listedOnly = await restoreLegacySubchannels(guild, db, config);
         const list = [

@@ -32,6 +32,8 @@ type Entry = {
   role_id: string | null;
   state: string;
 };
+export type ApprovalCard = { channel: string; message: string };
+
 type Adoption = { channel: TextChannel; role: Role; name: string };
 const view = PermissionFlagsBits.ViewChannel;
 const requestId = () => randomUUID();
@@ -76,6 +78,10 @@ export class Subchannels {
       WHERE state NOT IN ('rejected','closed');
     CREATE UNIQUE INDEX IF NOT EXISTS subchannel_channel ON subchannel(guild,channel_id) WHERE state <> 'closed';
     CREATE UNIQUE INDEX IF NOT EXISTS subchannel_role ON subchannel(guild,role_id) WHERE state <> 'closed';
+    CREATE TABLE IF NOT EXISTS subchannel_approval (
+      guild TEXT NOT NULL, id TEXT NOT NULL, channel TEXT NOT NULL, message TEXT NOT NULL,
+      PRIMARY KEY (guild,id)
+    ) STRICT;
     CREATE TABLE IF NOT EXISTS subchannel_created (guild TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(guild,id));
     CREATE TABLE IF NOT EXISTS subchannel_topology_history (
       guild TEXT NOT NULL, id TEXT NOT NULL, observed_at TEXT NOT NULL,
@@ -83,7 +89,13 @@ export class Subchannels {
     ) STRICT;`);
   }
 
-  async request(guild: Guild, user: string, rawName: string, topic: string): Promise<Entry> {
+  async request(
+    guild: Guild,
+    user: string,
+    rawName: string,
+    topic: string,
+    canRetry?: (card: ApprovalCard | undefined) => Promise<boolean>,
+  ): Promise<Entry> {
     const category = await this.category(guild);
     const actor = await fetchMember(guild, user);
     if (!this.config.memberRoleId || !actor.roles.cache.has(this.config.memberRoleId)) {
@@ -91,7 +103,19 @@ export class Subchannels {
     }
     const name = normalizeChannelName(rawName);
     if (this.activeMapping(guild.id, name)) await this.restoreLegacy(guild);
-    this.checkName(guild, name);
+    const previous = this.db
+      .prepare(
+        "SELECT * FROM subchannel WHERE guild=? AND name=? AND state NOT IN ('rejected','closed')",
+      )
+      .get(guild.id, name) as Entry | undefined;
+    if (previous) {
+      if (previous.state !== "pending" || previous.requester !== user || !canRetry) {
+        throw new GuildActionError("이미 사용 중이거나 신청된 채널 이름입니다.");
+      }
+      if (!(await canRetry(this.approvalCard(guild, previous.id)))) {
+        throw new GuildActionError("이미 승인 대기 중인 신청입니다.");
+      }
+    }
     if (
       (await guild.channels.fetch()).some((c) => c?.parentId === category.id && c.name === name)
     ) {
@@ -107,12 +131,36 @@ export class Subchannels {
       state: "pending",
     };
     if (!record.topic) throw new GuildActionError("채널 주제를 입력하세요.");
-    this.db
-      .prepare(
-        "INSERT INTO subchannel (guild,id,name,topic,requester,state) VALUES (?,?,?,?,?,'pending')",
-      )
-      .run(guild.id, record.id, name, record.topic, user);
+    transaction(this.db, () => {
+      if (previous) this.claim(guild.id, previous.id, "pending", "rejected");
+      this.checkName(guild, name);
+      this.db
+        .prepare(
+          "INSERT INTO subchannel (guild,id,name,topic,requester,state) VALUES (?,?,?,?,?,'pending')",
+        )
+        .run(guild.id, record.id, name, record.topic, user);
+    });
     return record;
+  }
+
+  recordApprovalCard(guild: Guild, id: string, card: ApprovalCard) {
+    this.scope(guild);
+    this.db
+      .prepare("INSERT INTO subchannel_approval (guild,id,channel,message) VALUES (?,?,?,?)")
+      .run(guild.id, id, card.channel, card.message);
+  }
+
+  approvalCard(guild: Guild, id: string): ApprovalCard | undefined {
+    this.scope(guild);
+    return this.db
+      .prepare("SELECT channel,message FROM subchannel_approval WHERE guild=? AND id=?")
+      .get(guild.id, id) as ApprovalCard | undefined;
+  }
+
+  approvalApplicant(guild: Guild, id: string) {
+    this.scope(guild);
+    const { name, requester } = this.find(guild.id, id);
+    return { name, requester };
   }
 
   list(guild: Guild) {
@@ -156,7 +204,7 @@ export class Subchannels {
   }
 
   async decide(guild: Guild, actor: string, id: string, approve: boolean) {
-    const category = await this.category(guild);
+    this.scope(guild);
     await requireStaff(guild, actor, this.config.staffRoleId);
     const item = this.find(guild.id, id);
     if (item.state !== "pending") throw new GuildActionError("이미 처리된 신청입니다.");
@@ -165,6 +213,7 @@ export class Subchannels {
       return "채널 신청을 거절했습니다.";
     }
 
+    const category = await this.category(guild);
     const bot = await requireBotPermissions(guild, true);
     const applicant = await fetchMember(guild, item.requester);
     if (!this.config.memberRoleId || !applicant.roles.cache.has(this.config.memberRoleId)) {
@@ -233,22 +282,72 @@ export class Subchannels {
     this.claim(guild.id, id, "pending", "rejected");
   }
 
+  membershipSuggestions(
+    guild: Guild,
+    user: string,
+    hasRole: (id: string) => boolean,
+    action: "join" | "leave",
+    input: string,
+  ): { name: string; value: string }[] {
+    this.scope(guild);
+    const categoryId = this.config.subchannelCategoryId;
+    const bot = guild.members.me;
+    if (
+      !categoryId ||
+      guild.channels.cache.get(categoryId)?.type !== ChannelType.GuildCategory ||
+      !bot?.permissions.has(PermissionFlagsBits.ManageRoles) ||
+      (action === "join" && !this.canJoin(guild.id, user, hasRole))
+    )
+      return [];
+
+    // Suggestions are a read-only hint from Discord's gateway cache. Executing the
+    // command still fetches and validates the live role and channel state.
+    const query = input.trim().toLowerCase().replace(/\s+/gu, "-");
+    const rows = this.db
+      .prepare(
+        `SELECT name,channel_id,role_id FROM subchannel
+        WHERE guild=? AND state='active' AND instr(name, ?) > 0
+        ORDER BY (instr(name, ?) = 1) DESC, name`,
+      )
+      .all(guild.id, query, query) as Pick<Entry, "name" | "channel_id" | "role_id">[];
+    const result: { name: string; value: string }[] = [];
+    for (const row of rows) {
+      if (!row.role_id || hasRole(row.role_id) !== (action === "leave")) continue;
+      const role = guild.roles.cache.get(row.role_id);
+      if (!role || role.id === guild.id || role.managed || !role.editable) continue;
+      if (action === "join") {
+        const channel = guild.channels.cache.get(row.channel_id ?? "") ?? null;
+        try {
+          const checked = this.checkedChannel(guild, channel, role.id, categoryId, bot.id);
+          if (!this.roleHasSafeScope(guild, checked.id, role, false, guild.channels.cache.values()))
+            continue;
+        } catch (error) {
+          if (!(error instanceof GuildActionError)) throw error;
+          continue;
+        }
+      }
+      result.push({ name: row.name, value: row.name });
+      if (result.length === 25) break;
+    }
+    return result;
+  }
+
+  private canJoin(guild: string, user: string, hasRole: (id: string) => boolean) {
+    return Boolean(
+      this.config.memberRoleId &&
+        hasRole(this.config.memberRoleId) &&
+        (!this.config.punishRoleId || !hasRole(this.config.punishRoleId)) &&
+        !this.db.prepare("SELECT 1 FROM punishment WHERE guild=? AND user=?").get(guild, user),
+    );
+  }
+
   async membership(guild: Guild, user: string, name: string, join: boolean) {
     return withMemberLock(guild.id, user, async () => {
       const category = await this.category(guild);
       const item = this.lookup(guild, name);
       const actor = await fetchMember(guild, user);
       const bot = await requireBotPermissions(guild, false);
-      const suspended = this.db
-        .prepare("SELECT 1 FROM punishment WHERE guild=? AND user=?")
-        .get(guild.id, user);
-      if (
-        join &&
-        (suspended ||
-          !this.config.memberRoleId ||
-          !actor.roles.cache.has(this.config.memberRoleId) ||
-          (this.config.punishRoleId && actor.roles.cache.has(this.config.punishRoleId)))
-      ) {
+      if (join && !this.canJoin(guild.id, user, (id) => actor.roles.cache.has(id))) {
         throw new GuildActionError("정지되지 않은 회원만 참여할 수 있습니다.");
       }
       const role = await manageableRole(guild, item.role_id ?? undefined);
