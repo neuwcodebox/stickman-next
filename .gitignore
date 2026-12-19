@@ -1,0 +1,24 @@
+# Machine-local data and OS metadata.
+.local/
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Real environment values stay local; examples must contain dummy values only.
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# Dependencies, build artifacts and runtime data.
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+/data/
+/backups/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+bot.txt
+# Keep lockfiles and shared project configuration trackable.
