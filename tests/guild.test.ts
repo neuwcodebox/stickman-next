@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import {
+  type AutocompleteInteraction,
   ChannelType,
   type ChatInputCommandInteraction,
   type Guild,
@@ -9,7 +10,12 @@ import {
   PermissionFlagsBits,
 } from "discord.js";
 import type { Config } from "../src/config.js";
-import { additionalMemberIds, handleGuildInteraction } from "../src/guild/index.js";
+import {
+  additionalMemberIds,
+  guildCommands,
+  handleGuildAutocomplete,
+  handleGuildInteraction,
+} from "../src/guild/index.js";
 import { Moderation } from "../src/guild/moderation.js";
 import { normalizeChannelName, privateOverwrites, Subchannels } from "../src/guild/subchannels.js";
 
@@ -116,13 +122,16 @@ function fixture(
     id: "1",
     roles: {
       everyone: { permissions: { bitfield: permissions.everyone ?? 0n } },
+      cache: roles,
       fetch: async (id?: string) => (id ? roles.get(id) : roles),
     },
     members: {
+      me: { id: "15", permissions: { has: () => true } },
       fetch: async ({ user }: { user: string }) => (user === actor.id ? actor : target),
       fetchMe: async () => ({ id: "15", permissions: { has: () => true } }),
     },
     channels: {
+      cache: channelMap,
       fetch: async (id?: string) =>
         id
           ? channelMap.get(id)
@@ -609,4 +618,81 @@ test("a target-channel moderation grant keeps the legacy channel visible but not
   } finally {
     f.db.close();
   }
+});
+
+test("only join and leave advertise subchannel name autocomplete", () => {
+  const command = guildCommands.find(({ name }) => name === "subchannel");
+  assert.ok(command);
+  const options = command.options as {
+    name: string;
+    options?: { name: string; autocomplete?: boolean }[];
+  }[];
+  assert.deepEqual(
+    options
+      .filter((option) => option.options?.some(({ autocomplete }) => autocomplete))
+      .map(({ name }) => name),
+    ["join", "leave"],
+  );
+});
+
+test("membership autocomplete suggests eligible names without reading Discord via REST", async () => {
+  const f = fixture();
+  const options = { ...config, subchannelCategoryId: "9" };
+  new Subchannels(f.db, options);
+  f.db.exec(
+    `INSERT INTO subchannel (guild,id,name,topic,requester,channel_id,role_id,state) VALUES
+    ('1','a','room','private details','2','10','14','active'),
+    ('1','b','closed','old details','2',NULL,NULL,'closed'),
+    ('1','c','unavailable','stale details','2','999','13','active')`,
+  );
+  const unexpected = () => {
+    throw new Error("autocomplete unexpectedly called Discord REST");
+  };
+  f.guild.members.fetch = unexpected;
+  f.guild.members.fetchMe = unexpected;
+  f.guild.channels.fetch = unexpected;
+  f.guild.roles.fetch = unexpected;
+  const suggest = async (action: "join" | "leave", value = "", guildId = "1") => {
+    const responses: unknown[] = [];
+    const input = {
+      guild: f.guild,
+      guildId,
+      commandName: "subchannel",
+      user: { id: "3" },
+      member: { roles: [...f.targetRoles] },
+      options: {
+        getSubcommand: () => action,
+        getFocused: () => ({ name: "name", value }),
+      },
+      respond: async (choices: unknown) => {
+        responses.push(choices);
+      },
+    } as unknown as AutocompleteInteraction;
+    await handleGuildAutocomplete(input, f.db, options);
+    return responses;
+  };
+  const room = [[{ name: "room", value: "room" }]];
+  assert.deepEqual(await suggest("join", " RO "), room);
+  assert.deepEqual(await suggest("join", "no match"), [[]]);
+  assert.deepEqual(await suggest("join", "", "different-guild"), []);
+  assert.deepEqual(await suggest("leave"), [[]]);
+  f.db.exec("INSERT INTO punishment (guild,user,state) VALUES ('1','3','active')");
+  assert.deepEqual(await suggest("join"), [[]]);
+  f.targetRoles.add("14");
+  assert.deepEqual(await suggest("join"), [[]]);
+  assert.deepEqual(await suggest("leave"), room);
+  f.db.close();
+});
+
+test("autocomplete filters out roles with permissions unrelated to their subchannel", () => {
+  const f = fixture({
+    targetOverwrite: PermissionFlagsBits.ViewChannel | PermissionFlagsBits.ManageMessages,
+  });
+  const channels = new Subchannels(f.db, { ...config, subchannelCategoryId: "9" });
+  f.db.exec("INSERT INTO subchannel VALUES ('1','a','room','topic','2','10','14','active')");
+  assert.deepEqual(
+    channels.membershipSuggestions(f.guild, "3", (id) => f.targetRoles.has(id), "join", ""),
+    [],
+  );
+  f.db.close();
 });

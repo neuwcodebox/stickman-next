@@ -23,6 +23,7 @@ import { handlePowder, powderCommand } from "./features/powder.js";
 import { presenceDelayMs, selectPresence } from "./features/presence.js";
 import {
   guildCommands,
+  handleGuildAutocomplete,
   handleGuildInteraction,
   punishSpam,
   reconcilePunishments,
@@ -203,11 +204,12 @@ export async function runBot(token: string, config: Config) {
   });
   client.on(Events.InteractionCreate, (interaction) =>
     track(async () => {
-      if (
-        interaction.guildId !== config.guildId ||
-        (!interaction.isChatInputCommand() && !interaction.isButton())
-      )
+      if (interaction.guildId !== config.guildId) return;
+      if (interaction.isAutocomplete()) {
+        await handleGuildAutocomplete(interaction, db, config);
         return;
+      }
+      if (!interaction.isChatInputCommand() && !interaction.isButton()) return;
       try {
         if (await handleGuildInteraction(interaction, db, config)) return;
         if (!interaction.isChatInputCommand()) return;
