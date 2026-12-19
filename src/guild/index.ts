@@ -2,6 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import {
   ActionRowBuilder,
   AttachmentBuilder,
+  type AutocompleteInteraction,
   ButtonBuilder,
   type ButtonInteraction,
   ButtonStyle,
@@ -60,13 +61,17 @@ const builders = [
       s
         .setName("join")
         .setDescription("선택한 채널에 참여합니다")
-        .addStringOption((o) => o.setName("name").setDescription("채널명").setRequired(true)),
+        .addStringOption((o) =>
+          o.setName("name").setDescription("채널명").setRequired(true).setAutocomplete(true),
+        ),
     )
     .addSubcommand((s) =>
       s
         .setName("leave")
         .setDescription("선택한 채널에서 나갑니다")
-        .addStringOption((o) => o.setName("name").setDescription("채널명").setRequired(true)),
+        .addStringOption((o) =>
+          o.setName("name").setDescription("채널명").setRequired(true).setAutocomplete(true),
+        ),
     )
     .addSubcommand((s) =>
       s
@@ -131,6 +136,29 @@ export async function reconcilePunishments(
 ): Promise<void> {
   if (guild.id !== config.guildId) return;
   await getServices(db, config).moderation.reconcile(guild);
+}
+
+export async function handleGuildAutocomplete(
+  interaction: AutocompleteInteraction,
+  db: DatabaseSync,
+  config: Config,
+) {
+  const { guild, guildId, member } = interaction;
+  if (guildId !== config.guildId || interaction.commandName !== "subchannel") return;
+  const action = interaction.options.getSubcommand();
+  const focused = interaction.options.getFocused(true);
+  if (!guild || !member || (action !== "join" && action !== "leave") || focused.name !== "name") {
+    await interaction.respond([]);
+    return;
+  }
+  const roles = member.roles;
+  const hasRole = Array.isArray(roles)
+    ? (id: string) => roles.includes(id)
+    : (id: string) => roles.cache.has(id);
+  const { subchannels } = getServices(db, config);
+  await interaction.respond(
+    subchannels.membershipSuggestions(guild, interaction.user.id, hasRole, action, focused.value),
+  );
 }
 
 export async function handleGuildInteraction(
