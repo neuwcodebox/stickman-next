@@ -311,7 +311,7 @@ export async function onMessage(message: Message, store: CommunityStore, config:
       }
       await member.send({
         content:
-          `[${guild.name} : ${message.channel.name}] ${message.author.username}\n"${message.content.trim()}"`.slice(
+          `원문: <${message.url}>\n[${guild.name} : ${message.channel.name}] ${message.author.username}\n"${message.content.trim()}"`.slice(
             0,
             2000,
           ),
