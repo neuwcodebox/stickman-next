@@ -19,7 +19,8 @@ function httpUrl(value: string) {
 }
 
 export function memoCard(title: string, body: string, revision: number, updatedAt: string) {
-  const embed = new EmbedBuilder().setTitle(title.slice(0, 256)).setColor(0x00ff7f);
+  const visibleTitle = title.slice(0, 256);
+  const embed = new EmbedBuilder().setTitle(visibleTitle).setColor(0x00ff7f);
   let footer = "";
   let iconURL: string | undefined;
   const description: string[] = [];
@@ -58,14 +59,20 @@ export function memoCard(title: string, body: string, revision: number, updatedA
   }
 
   const suffix = `(rev${revision})`;
-  const text = footer ? `${footer.slice(0, 2048 - suffix.length - 1)} ${suffix}` : suffix;
+  const visibleFooter = footer.slice(0, 2048 - suffix.length - 1);
+  const text = visibleFooter ? `${visibleFooter} ${suffix}` : suffix;
   embed.setFooter(iconURL ? { text, iconURL } : { text });
   if (Number.isFinite(Date.parse(updatedAt))) embed.setTimestamp(Date.parse(updatedAt));
   const desc = description.join("\n").trim();
-  const visible = desc.slice(0, 4096);
-  embed.setDescription(visible || blank);
-  let budget = 6000 - title.slice(0, 256).length - text.length - (visible || blank).length;
-  let truncated = desc.length !== visible.length || fields.length > 25;
+  let budget = 6000 - visibleTitle.length - text.length;
+  const visible = desc.slice(0, Math.min(4096, budget)) || blank;
+  embed.setDescription(visible);
+  budget -= visible.length;
+  let truncated =
+    visibleTitle.length !== title.length ||
+    visibleFooter.length !== footer.length ||
+    desc.length > visible.length ||
+    fields.length > 25;
   for (const field of fields.slice(0, 25)) {
     const value = field.lines.join("\n").trim() || blank;
     const name = field.name.slice(0, Math.min(256, budget - 1));

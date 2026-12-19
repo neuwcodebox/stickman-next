@@ -50,3 +50,15 @@ test("Powder Toy card includes the original preview and download destinations", 
     /https:\/\/powdertoy.co.uk\/GetSave.util\?ID=467931/,
   );
 });
+
+test("long unfielded details and footer share the overall character budget", () => {
+  const { embed, truncated } = memoCard(
+    "t".repeat(120),
+    `!footer ${"f".repeat(1900)}\n${"d".repeat(4000)}`,
+    10,
+    "invalid",
+  );
+  assert.equal(truncated, true);
+  assert.ok(embed.length <= 6000);
+  assert.doesNotThrow(() => embed.toJSON());
+});
