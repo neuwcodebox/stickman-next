@@ -9,15 +9,15 @@
 | shutdown | 프로세스 관리 | **차이:** 봇에 서버 제어 권한을 주지 않는다. Discord에서 영구 중지할 수 없다. |
 | js | 없음 | **범위 제외:** 일반 채팅의 임의 코드를 실행하지 않는다. 이관된 메모 내용 역시 실행하지 않는다. |
 | status, delstatus | /presence add, remove | 앱 소유자 권한. 상태 후보 추가·중복 제거·삭제. 자동 상태는 60–3,659초 후 다시 선택, 절반은 표시 없음. 후보 계약 테스트 완료, Discord 상태 관찰은 미검증. |
-| memo, append, appendln | /memo view, set, append, append-line | 제목·리디렉션·형식·개행·이력. 쓰기 권한 차이는 해소하거나 명시 결정할 것. |
+| memo, append, appendln | /memo view, set, append, append-line | 제목·리디렉션·형식·개행·이력. 같은 길드에서 슬래시 명령을 쓸 수 있는 사용자의 공동 메모 편집 동작을 유지한다. |
 | delmemo | /memo delete | 원본은 삭제 시 리비전을 올리지 않고 직전 내용과 리비전을 보관. 새 삭제·복구 테스트 완료. 이미 다른 번호로 기록된 기존 이력은 재번호화하지 않는다. |
 | rawmemo, revision (rev) | /memo raw, revision | 정해진 리비전 원문을 첨부한다. 이전 리비전과 현재 원문 조회를 각각 검증한다. |
 | memos, recent | /memo search, recent | 제목과 최근 수정 최대 20개. 최근 목록은 프로세스에만 있고 반복 수정이 각각 나타난다. 최근 목록 테스트 완료. |
 | revert | /memo restore | 번호가 없으면 직전 이력 또는 삭제 직전 내용, 번호가 있으면 해당 리비전 복구. 삭제 후 번호 흐름 테스트 완료. |
 | profile, introduce | /profile, /introduce | 본인 또는 지정 회원의 길드 별명/아바타·소개·레벨·XP; 소개는 본인만 수정. |
-| welcome | /welcome | 스태프만, 여러 회원에 회원 역할 부여. 원본에 없는 대상 수 제약을 확인할 것. |
+| welcome | /welcome | 스태프만, 여러 회원에 회원 역할 부여. 선택기 외 추가 멘션 목록을 받아 기존 일괄 승인 흐름을 유지한다. |
 | punish, release | /punish, /release | 스태프만, 회원/정지 역할 전환, 기간과 수동 해제, 정지 중 재지정, 재시작 후 해제 검증. |
-| channel | /subchannel request | 회원 신청, 본인 확인, 신청자가 스태프면 추가 승인 없음, 아니면 스태프 승인. 새 흐름과 비교해 누락 해결 필요. |
+| channel | /subchannel request | 회원 신청, 본인 확인, 신청자가 스태프면 추가 승인 없음, 아니면 스태프 승인. 신청자 본인의 슬래시 제출, 스태프 본인 신청은 즉시 처리, 다른 회원 신청은 원래 채널에 승인 버튼을 남긴다. 설정된 승인 채널이 있으면 그 채널을 사용한다. |
 | channels, join, leave, close | /subchannel list, join, leave, close | 기존 카테고리 및 역할을 그대로 사용. 목록에는 제목·주제, 가입은 회원, 탈퇴는 해당 역할 보유자, 폐쇄는 스태프 확인. 기존 역할 삭제 또는 변경을 추정하지 않는다. |
 | keyword | /keyword | 최대 10개, 토글과 목록, 일치 대소문자·작성자·멘션 제외·현재 읽기 권한·DM. |
 | id | /id | UInt32 ID·작품/작성자/설명/표/미리보기/온라인 페이지/다운로드. **차이:** 앱 실행 인자는 제공하지만 원본의 클릭 실행 링크는 아직 미검증. |

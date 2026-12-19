@@ -141,10 +141,7 @@ export class Subchannels {
 
   async decide(guild: Guild, actor: string, id: string, approve: boolean) {
     const category = await this.category(guild);
-    const moderator = await requireStaff(guild, actor, this.config.staffRoleId);
-    if (approve && !moderator.permissions.has(PermissionFlagsBits.ManageChannels)) {
-      throw new GuildActionError("채널을 승인하려면 채널 관리 권한이 필요합니다.");
-    }
+    await requireStaff(guild, actor, this.config.staffRoleId);
     const item = this.find(guild.id, id);
     if (item.state !== "pending") throw new GuildActionError("이미 처리된 신청입니다.");
     if (!approve) {

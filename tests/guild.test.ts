@@ -3,6 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { ChannelType, type Guild, OverwriteType, PermissionFlagsBits } from "discord.js";
 import type { Config } from "../src/config.js";
+import { additionalMemberIds } from "../src/guild/index.js";
 import { Moderation } from "../src/guild/moderation.js";
 import { normalizeChannelName, privateOverwrites, Subchannels } from "../src/guild/subchannels.js";
 
@@ -296,6 +297,29 @@ test("staff can review queued requests even when there is no approval channel", 
     assert.equal((await subchannels.pending(f.guild, "2"))[0]?.id, pending.id);
     await subchannels.decide(f.guild, "2", pending.id, false);
     assert.deepEqual(await subchannels.pending(f.guild, "2"), []);
+  } finally {
+    f.db.close();
+  }
+});
+
+test("legacy welcome can accept a batch of member mentions beyond the slash picker options", () => {
+  const ids = Array.from({ length: 9 }, (_, index) => `12345678901234567${index}`);
+  assert.deepEqual(additionalMemberIds(ids.map((id) => `<@${id}>`).join(", ")), ids);
+  assert.deepEqual(additionalMemberIds(`<@!${ids[0]}> ${ids[0]}`), [ids[0]]);
+  assert.throws(() => additionalMemberIds("@everyone"), /Discord ID/);
+});
+
+test("legacy staff can replace the end time of an already suspended member", async () => {
+  const f = fixture();
+  const moderation = new Moderation(f.db, config);
+  try {
+    await moderation.punish(f.guild, "2", "3", 15);
+    const operations = f.calls();
+    await moderation.punish(f.guild, "2", "3", null);
+    const state = f.db.prepare("SELECT until,state FROM punishment WHERE user='3'").get();
+    assert.equal(state?.until, null);
+    assert.equal(state?.state, "active");
+    assert.equal(f.calls(), operations);
   } finally {
     f.db.close();
   }

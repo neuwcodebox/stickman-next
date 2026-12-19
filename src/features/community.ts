@@ -97,13 +97,13 @@ export class CommunityStore {
   }
 }
 
-function choose(input: string) {
-  const split = input.includes("\n") ? /\r?\n/ : input.includes(",") ? "," : /\s+/;
+export function choose(input: string, draw: (ceiling: number) => number = randomInt) {
+  const split = input.includes("\n") ? "\n" : input.includes(",") ? "," : " ";
   const parts = input
     .split(split)
     .map((part) => part.trim())
     .filter(Boolean);
-  return parts.length ? parts[randomInt(parts.length)] : undefined;
+  return parts.length ? parts[draw(parts.length)] : undefined;
 }
 
 export const communityCommands = [
@@ -170,12 +170,16 @@ export async function handleCommunity(
     case "ping":
       await say("pong!", false);
       break;
-    case "pick":
+    case "pick": {
+      const result = choose(interaction.options.getString("choices", true));
       await say(
-        choose(interaction.options.getString("choices", true)) ?? "후보를 하나 이상 입력해주세요.",
+        result
+          ? `<@${interaction.user.id}>님을 위한 선택: ${result}`
+          : "후보를 하나 이상 입력해주세요.",
         false,
       );
       break;
+    }
     case "profile": {
       const user = interaction.options.getUser("member") ?? interaction.user;
       const member = await interaction.guild?.members.fetch(user.id);
@@ -291,29 +295,17 @@ export function experienceFor(message: Pick<Message, "content" | "channelId">, c
 export function isCafeWork(message: Pick<Message, "content" | "channelId">, config: Config) {
   return (
     message.channelId === config.worksChannelId &&
-    /(?:^|[\s<(])https?:\/\/cafe\.naver\.com\/powdertoy\//i.test(message.content)
+    message.content.includes("cafe.naver.com/powdertoy/")
   );
 }
 
 export async function onMessage(message: Message, store: CommunityStore, config: Config) {
-  if (
-    message.guild?.id !== config.guildId ||
-    !message.inGuild() ||
-    message.author.bot ||
-    message.webhookId ||
-    message.system
-  )
-    return;
+  if (!message.inGuild() || message.guildId !== config.guildId) return;
   const guild = message.guild;
   const xpConfig = legacyXpConfig(config, message.channel, guild.channels.cache.values());
   store.award(message.author.id, experienceFor(message, xpConfig));
   if (isCafeWork(message, xpConfig)) await message.react("❤️").catch(() => undefined);
-  if (
-    !message.content ||
-    message.mentions.users.size ||
-    message.mentions.everyone ||
-    message.mentions.roles.size
-  )
+  if (!message.content || message.author.bot || message.webhookId || message.mentions.users.size)
     return;
   for (const id of store.subscribers(message.author.id, message.content)) {
     try {
@@ -329,7 +321,7 @@ export async function onMessage(message: Message, store: CommunityStore, config:
       }
       await member.send({
         content:
-          `[${guild.name} / ${message.channel.name}] ${message.author.displayName}\n${message.content.slice(0, 1550)}\n${message.url}`.slice(
+          `[${guild.name} : ${message.channel.name}] ${message.author.username}\n"${message.content.trim()}"`.slice(
             0,
             2000,
           ),

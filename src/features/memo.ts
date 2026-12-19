@@ -4,9 +4,7 @@ import {
   type ChatInputCommandInteraction,
   MessageFlags,
   SlashCommandBuilder,
-  type User,
 } from "discord.js";
-import type { Config } from "../config.js";
 import { transaction } from "../store.js";
 import { memoCard } from "./memo-card.js";
 
@@ -199,13 +197,7 @@ export type MemoInput =
       revision?: number;
     };
 
-export async function memoReply(
-  input: MemoInput,
-  author: User,
-  service: MemoService,
-  config: Config,
-  fetchRoles: (authorId: string) => Promise<Set<string>>,
-) {
+export function memoReply(input: MemoInput, service: MemoService) {
   if (!("title" in input)) {
     const rows = service.list(input.query ?? "", input.action === "recent");
     const listed = rows
@@ -256,12 +248,6 @@ export async function memoReply(
       files: [memoFile(row)],
     };
   }
-  const roles = await fetchRoles(author.id);
-  const staff = config.staffRoleId && roles.has(config.staffRoleId);
-  const member = config.memberRoleId && roles.has(config.memberRoleId);
-  if (!staff && (!member || action === "delete" || action === "restore")) {
-    return { content: "이 메모를 변경할 권한이 없어요." };
-  }
   const body = input.body ?? "";
   if (["set", "append", "append-line"].includes(action) && (!body.trim() || body.length > 6000)) {
     return { content: "본문을 1~6,000자로 입력해주세요." };
@@ -278,11 +264,7 @@ function memoFile(row: MemoRow) {
   });
 }
 
-export async function handleMemo(
-  interaction: ChatInputCommandInteraction,
-  service: MemoService,
-  config: Config,
-) {
+export async function handleMemo(interaction: ChatInputCommandInteraction, service: MemoService) {
   const action = interaction.options.getSubcommand();
   const title = interaction.options.getString("title");
   const input = (
@@ -296,15 +278,7 @@ export async function handleMemo(
         }
   ) as MemoInput;
   if (!interaction.guild) return;
-  const guild = interaction.guild;
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-  const reply = await memoReply(
-    input,
-    interaction.user,
-    service,
-    config,
-    async (id) =>
-      new Set((await guild.members.fetch({ user: id, force: true })).roles.cache.keys()),
-  );
+  const reply = memoReply(input, service);
   await interaction.editReply({ ...reply, allowedMentions: { parse: [] } });
 }

@@ -4,6 +4,7 @@ import { ChannelType } from "discord.js";
 import { loadConfig, snowflake } from "../src/config.js";
 import {
   CommunityStore,
+  choose,
   experienceFor,
   isCafeWork,
   legacyXpConfig,
@@ -75,7 +76,7 @@ test("XP carries into the next level and preserves large Discord IDs", (t) => {
       { channelId: "2", content: "https://other.example/?q=https://cafe.naver.com/powdertoy/123" },
       config,
     ),
-    false,
+    true,
   );
 });
 
@@ -170,5 +171,24 @@ test("legacy status chooses a random minute-to-hour delay and clears half of the
   assert.equal(
     presenceDelayMs((ceiling) => ceiling - 1),
     3659000,
+  );
+});
+
+test("legacy pick prioritizes newline, then comma, then literal space", () => {
+  assert.equal(
+    choose("a,b\nc,d", () => 0),
+    "a,b",
+  );
+  assert.equal(
+    choose("a b, c d", () => 1),
+    "c d",
+  );
+  assert.equal(
+    choose("a\tb c", () => 0),
+    "a\tb",
+  );
+  assert.equal(
+    choose("   ", () => 0),
+    undefined,
   );
 });

@@ -196,7 +196,7 @@ export async function runBot(token: string, config: Config) {
         if (await handleGuildInteraction(interaction, db, config)) return;
         if (!interaction.isChatInputCommand()) return;
         if (interaction.commandName === "id") await handlePowder(interaction);
-        else if (interaction.commandName === "memo") await handleMemo(interaction, memos, config);
+        else if (interaction.commandName === "memo") await handleMemo(interaction, memos);
         else await handleCommunity(interaction, community);
       } catch (error) {
         const id = randomUUID().slice(0, 8);

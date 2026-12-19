@@ -108,15 +108,19 @@ export class Moderation {
         else if (!this.config.staffRoleId || target.roles.cache.has(this.config.staffRoleId))
           return "";
         const old = this.db
-          .prepare("SELECT state FROM punishment WHERE guild=? AND user=?")
+          .prepare("SELECT state, count FROM punishment WHERE guild=? AND user=?")
           .get(guild.id, user);
-        if (seconds !== null && (!Number.isSafeInteger(seconds) || seconds <= 0))
-          throw new GuildActionError("정지 시간은 양의 정수(초)여야 합니다.");
+        if (seconds !== null && (!Number.isSafeInteger(seconds) || seconds < 0))
+          throw new GuildActionError("정지 시간은 0 이상의 정수(초)여야 합니다.");
         const until = seconds === null ? null : new Date(Date.now() + seconds * 1000).toISOString();
-        if (!actor && old?.state === "active" && target.roles.cache.has(stopped.id)) {
+        if (
+          old?.state === "active" &&
+          target.roles.cache.has(stopped.id) &&
+          !target.roles.cache.has(regular.id)
+        ) {
           this.db
             .prepare("UPDATE punishment SET until=?,count=? WHERE guild=? AND user=?")
-            .run(until, strike, guild.id, user);
+            .run(until, actor ? Number(old.count ?? 0) : strike, guild.id, user);
           return "정지 시간을 갱신했습니다.";
         }
         if (old || !target.roles.cache.has(regular.id) || target.roles.cache.has(stopped.id)) {
