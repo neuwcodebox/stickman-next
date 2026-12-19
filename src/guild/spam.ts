@@ -16,22 +16,20 @@ function roundEven(value: number) {
 export class SpamDetector {
   private readonly lastByChannel = new Map<string, LastMessage>();
   private readonly user = new Map<string, Gamer>();
-  private resetRequired = false;
+  constructor(private lastSunday?: string) {}
 
   restore(user: string, count: number) {
     this.user.set(user, { score: 0, count });
   }
 
-  // JudgeService resets once on local Sunday, but not the last message per channel.
-  resetIfSunday(now: Date): boolean {
-    if (now.getDay() !== 0) {
-      this.resetRequired = true;
-      return false;
-    }
-    if (!this.resetRequired) return false;
-    this.resetRequired = false;
+  // Reset once on local Sunday, including a restart before that day's first reset.
+  resetIfSunday(now: Date): string | null {
+    if (now.getDay() !== 0) return null;
+    const date = `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()}`;
+    if (date === this.lastSunday) return null;
+    this.lastSunday = date;
     this.user.clear();
-    return true;
+    return date;
   }
 
   private resetScore(user: string) {

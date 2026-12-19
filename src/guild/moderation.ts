@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import type { Guild, GuildMember, Role } from "discord.js";
+import { type Guild, type GuildMember, PermissionFlagsBits, type Role } from "discord.js";
 import type { Config } from "../config.js";
 import { transaction } from "../store.js";
 import {
@@ -105,7 +105,14 @@ export class Moderation {
         const actor = actorId ? await requireStaff(guild, actorId, this.config.staffRoleId) : null;
         const [regular, stopped, target] = await this.roles(guild, user);
         if (actor) requireTarget(actor, target, [regular, stopped]);
-        else if (!this.config.staffRoleId || target.roles.cache.has(this.config.staffRoleId))
+        else if (
+          !this.config.staffRoleId ||
+          target.roles.cache.has(this.config.staffRoleId) ||
+          target.id === guild.ownerId ||
+          target.permissions.has(PermissionFlagsBits.Administrator) ||
+          target.permissions.has(PermissionFlagsBits.ManageGuild) ||
+          target.permissions.has(PermissionFlagsBits.ManageRoles)
+        )
           return "";
         const old = this.db
           .prepare("SELECT state, count FROM punishment WHERE guild=? AND user=?")

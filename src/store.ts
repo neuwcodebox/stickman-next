@@ -31,6 +31,9 @@ export function openStore(path: string): DatabaseSync {
         guild TEXT NOT NULL, user TEXT NOT NULL, until TEXT, state TEXT NOT NULL,
         legacy_raw TEXT, count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (guild, user)
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS moderation_clock (
+        guild TEXT NOT NULL PRIMARY KEY, last_sunday TEXT NOT NULL
+      ) STRICT;
       CREATE TABLE IF NOT EXISTS presence (
         guild TEXT NOT NULL, text TEXT NOT NULL, PRIMARY KEY (guild, text)
       ) STRICT;

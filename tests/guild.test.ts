@@ -40,6 +40,7 @@ function fixture() {
   ]);
   const actorRoles = new Set(["12"]);
   const targetRoles = new Set(["11"]);
+  const targetPermissions = new Set<bigint>();
   let calls = 0;
   let fail = false;
   const makeMember = (id: string, position: number, cache: Set<string>) => ({
@@ -47,7 +48,10 @@ function fixture() {
     user: { bot: false },
     guild: { ownerId: "42" },
     manageable: true,
-    permissions: { has: (p: bigint) => id === "2" && p === PermissionFlagsBits.ManageChannels },
+    permissions: {
+      has: (p: bigint) =>
+        id === "2" ? p === PermissionFlagsBits.ManageChannels : targetPermissions.has(p),
+    },
     roles: {
       cache,
       highest: rank(position),
@@ -110,6 +114,7 @@ function fixture() {
     guild,
     actorRoles,
     targetRoles,
+    targetPermissions,
     calls: () => calls,
     fail: () => {
       fail = true;
@@ -370,6 +375,28 @@ test("a legacy member's slash subchannel request stays in the original approval 
       /sticksub:approve:[^"]+:123456789012345678/,
     );
     assert.match(replies[0] ?? "", /승인 후/);
+  } finally {
+    f.db.close();
+  }
+});
+
+test("automatic moderation keeps configured staff and Discord permission holders exempt", async () => {
+  const f = fixture();
+  try {
+    const moderation = new Moderation(f.db, {
+      ...config,
+      autoModeration: { quietChannelId: "99" },
+    });
+    for (const permission of [
+      PermissionFlagsBits.Administrator,
+      PermissionFlagsBits.ManageGuild,
+      PermissionFlagsBits.ManageRoles,
+    ]) {
+      f.targetPermissions.add(permission);
+      assert.equal(await moderation.punishSpam(f.guild, "3", { seconds: 5, count: 1 }), false);
+      f.targetPermissions.delete(permission);
+    }
+    assert.equal(f.calls(), 0);
   } finally {
     f.db.close();
   }

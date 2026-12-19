@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ChannelType } from "discord.js";
+import { ChannelType, type User } from "discord.js";
 import { loadConfig, snowflake } from "../src/config.js";
 import {
   CommunityStore,
@@ -9,7 +9,7 @@ import {
   isCafeWork,
   legacyXpConfig,
 } from "../src/features/community.js";
-import { MemoService } from "../src/features/memo.js";
+import { MemoService, memoReply } from "../src/features/memo.js";
 import { lookupSave, powderReply } from "../src/features/powder.js";
 import { presenceDelayMs, selectPresence } from "../src/features/presence.js";
 import { openStore } from "../src/store.js";
@@ -191,4 +191,42 @@ test("legacy pick prioritizes newline, then comma, then literal space", () => {
     choose("   ", () => 0),
     undefined,
   );
+});
+
+test("memo command preserves deployed write authorization while restoring revision behavior", async (t) => {
+  const db = openStore(":memory:");
+  t.after(() => db.close());
+  const scope = {
+    guildId: "1",
+    database: ":memory:",
+    memberRoleId: "member",
+    staffRoleId: "staff",
+  };
+  const service = new MemoService(db, "1");
+  const author = { id: "author" } as User;
+  const roles =
+    (...ids: string[]) =>
+    async () =>
+      new Set(ids);
+  await memoReply(
+    { action: "set", title: "shared", body: "denied" },
+    author,
+    service,
+    scope,
+    roles(),
+  );
+  assert.equal(service.current("shared"), undefined);
+  await memoReply(
+    { action: "set", title: "shared", body: "written" },
+    author,
+    service,
+    scope,
+    roles("member"),
+  );
+  await memoReply({ action: "delete", title: "shared" }, author, service, scope, roles("member"));
+  assert.equal(service.resolve("shared").kind, "found");
+  await memoReply({ action: "delete", title: "shared" }, author, service, scope, roles("staff"));
+  assert.equal(service.resolve("shared").kind, "missing");
+  await memoReply({ action: "restore", title: "shared" }, author, service, scope, roles("staff"));
+  assert.equal(service.current("shared")?.revision, 1);
 });
