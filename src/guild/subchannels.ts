@@ -630,8 +630,18 @@ export class Subchannels {
     const item = this.find(guild.id, id);
     const role = await manageableRole(guild, item.role_id ?? undefined);
     const channel = await this.channel(guild, item.channel_id, role.id, category.id, bot.id);
-    const legacyRole = role.name === `Sub-${item.name}`;
-    const currentRole = role.name === `stickman-${item.name}` && this.createdByBot(guild.id, id);
+    const original = this.db
+      .prepare(
+        "SELECT old_name FROM subchannel_topology_history WHERE guild=? AND id=? AND event='channel_renamed' ORDER BY rowid LIMIT 1",
+      )
+      .get(guild.id, id)?.old_name;
+    const linkedNames = [item.name, original];
+    const legacyRole = linkedNames.some(
+      (name) => typeof name === "string" && role.name === `Sub-${name}`,
+    );
+    const currentRole =
+      this.createdByBot(guild.id, id) &&
+      linkedNames.some((name) => typeof name === "string" && role.name === `stickman-${name}`);
     const deleteRole =
       (legacyRole || currentRole) && (await this.roleIsolated(guild, channel.id, role, true));
     this.claim(guild.id, id, "active", "closing");
