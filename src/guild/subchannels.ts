@@ -2,14 +2,17 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
   ChannelType,
+  DiscordAPIError,
   type Guild,
   type GuildBasedChannel,
   OverwriteType,
   PermissionFlagsBits,
+  RESTJSONErrorCodes,
   type Role,
   type TextChannel,
 } from "discord.js";
 import type { Config } from "../config.js";
+import { transaction } from "../store.js";
 import {
   fetchMember,
   GuildActionError,
@@ -73,7 +76,11 @@ export class Subchannels {
       WHERE state NOT IN ('rejected','closed');
     CREATE UNIQUE INDEX IF NOT EXISTS subchannel_channel ON subchannel(guild,channel_id) WHERE state <> 'closed';
     CREATE UNIQUE INDEX IF NOT EXISTS subchannel_role ON subchannel(guild,role_id) WHERE state <> 'closed';
-    CREATE TABLE IF NOT EXISTS subchannel_created (guild TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(guild,id));`);
+    CREATE TABLE IF NOT EXISTS subchannel_created (guild TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(guild,id));
+    CREATE TABLE IF NOT EXISTS subchannel_topology_history (
+      guild TEXT NOT NULL, id TEXT NOT NULL, observed_at TEXT NOT NULL,
+      event TEXT NOT NULL, old_name TEXT NOT NULL, new_name TEXT
+    ) STRICT;`);
   }
 
   async request(guild: Guild, user: string, rawName: string, topic: string): Promise<Entry> {
@@ -83,6 +90,7 @@ export class Subchannels {
       throw new GuildActionError("회원 역할이 필요합니다.");
     }
     const name = normalizeChannelName(rawName);
+    if (this.activeMapping(guild.id, name)) await this.restoreLegacy(guild);
     this.checkName(guild, name);
     if (
       (await guild.channels.fetch()).some((c) => c?.parentId === category.id && c.name === name)
@@ -133,11 +141,18 @@ export class Subchannels {
 
   lookup(guild: Guild, name: string): Entry {
     this.scope(guild);
-    const item = this.db
-      .prepare("SELECT * FROM subchannel WHERE guild=? AND name=? AND state='active'")
-      .get(guild.id, normalizeChannelName(name)) as Entry | undefined;
+    // An administrator can give an existing channel a name outside the bot's creation limits.
+    const exact = name.trim();
+    const normalized = exact.toLowerCase().replace(/\s+/gu, "-");
+    const item = this.activeMapping(guild.id, exact) ?? this.activeMapping(guild.id, normalized);
     if (!item) throw new GuildActionError("등록된 채널이 없습니다.");
     return item;
+  }
+
+  private activeMapping(guild: string, name: string) {
+    return this.db
+      .prepare("SELECT * FROM subchannel WHERE guild=? AND name=? AND state='active'")
+      .get(guild, name) as Entry | undefined;
   }
 
   async decide(guild: Guild, actor: string, id: string, approve: boolean) {
@@ -384,11 +399,15 @@ export class Subchannels {
   async restoreLegacy(guild: Guild): Promise<{ name: string; topic: string }[]> {
     if (!this.config.subchannelCategoryId) return [];
     const category = await this.category(guild);
+    const active = this.db
+      .prepare("SELECT * FROM subchannel WHERE guild=? AND state='active'")
+      .all(guild.id) as Entry[];
     const [channels, roles, bot] = await Promise.all([
       guild.channels.fetch(),
       guild.roles.fetch(),
       guild.members.fetchMe({ force: true }),
     ]);
+    await this.reconcileTopology(guild, category.id, active, channels.values(), roles);
     const listedOnly: { name: string; topic: string }[] = [];
     for (const candidate of channels.values()) {
       if (candidate?.type !== ChannelType.GuildText || candidate.parentId !== category.id) continue;
@@ -421,6 +440,88 @@ export class Subchannels {
       }
     }
     return listedOnly;
+  }
+
+  private async reconcileTopology(
+    guild: Guild,
+    categoryId: string,
+    active: Entry[],
+    visibleChannels: Iterable<GuildBasedChannel | null>,
+    roles: ReadonlyMap<string, Role>,
+  ) {
+    const channels = new Map<string, GuildBasedChannel>();
+    const names = new Map<string, number>();
+    for (const channel of visibleChannels) {
+      if (!channel) continue;
+      channels.set(channel.id, channel);
+      if (channel.type === ChannelType.GuildText && channel.parentId === categoryId) {
+        names.set(channel.name, (names.get(channel.name) ?? 0) + 1);
+      }
+    }
+
+    const changes: { item: Entry; event: string; name: string | null }[] = [];
+    for (const item of active) {
+      if (!item.channel_id || !item.role_id) continue;
+      // Unlike channel inventories, a successful guild role inventory is not visibility-filtered.
+      if (!roles.has(item.role_id)) {
+        changes.push({ item, event: "role_deleted", name: null });
+        continue;
+      }
+      const channel = channels.get(item.channel_id);
+      if (!channel) {
+        // The guild inventory can omit channels the bot no longer has access to.
+        try {
+          await guild.channels.fetch(item.channel_id, { force: true });
+        } catch (error) {
+          if (
+            error instanceof DiscordAPIError &&
+            error.code === RESTJSONErrorCodes.UnknownChannel
+          ) {
+            changes.push({ item, event: "channel_deleted", name: null });
+          }
+        }
+        continue;
+      }
+      if (
+        channel.type === ChannelType.GuildText &&
+        channel.parentId === categoryId &&
+        channel.name &&
+        channel.name !== item.name &&
+        names.get(channel.name) === 1
+      )
+        changes.push({ item, event: "channel_renamed", name: channel.name });
+    }
+
+    // Retire mappings before renaming so a deleted entry cannot reserve a live channel's name.
+    if (!changes.length) return;
+    transaction(this.db, () => {
+      const change = this.db.prepare(
+        `UPDATE subchannel SET state=?,name=?
+        WHERE guild=? AND id=? AND state='active' AND name=? AND channel_id=? AND role_id=?`,
+      );
+      const occupied = this.db.prepare(
+        "SELECT 1 FROM subchannel WHERE guild=? AND name=? AND state NOT IN ('rejected','closed')",
+      );
+      const log = this.db.prepare("INSERT INTO subchannel_topology_history VALUES (?,?,?,?,?,?)");
+      const observed = new Date().toISOString();
+      for (const { item, event, name } of changes.sort(
+        (a, b) => Number(!!a.name) - Number(!!b.name),
+      )) {
+        if (name !== null && occupied.get(guild.id, name)) continue;
+        if (
+          change.run(
+            name === null ? "closed" : "active",
+            name ?? item.name,
+            guild.id,
+            item.id,
+            item.name,
+            item.channel_id,
+            item.role_id,
+          ).changes
+        )
+          log.run(guild.id, item.id, observed, event, item.name, name);
+      }
+    });
   }
 
   async close(guild: Guild, user: string, id: string) {
