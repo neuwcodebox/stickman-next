@@ -291,7 +291,36 @@ test("staff approval creates the channel private in the initial request; duplica
   await assert.rejects(() => service.decide(guild, "3", item.id, true), /스태프/);
   assert.equal(calls.length, 0);
   assert.deepEqual(service.list(guild), []);
-  await service.decide(guild, "2", item.id, true);
+  const dm: { user: string; content: string }[] = [];
+  let staffCard: unknown;
+  const settings = { ...config, subchannelCategoryId: "9", subchannelApprovalChannelId: "17" };
+  service.recordApprovalCard(guild, item.id, { channel: "17", message: "18" });
+  const approved = {
+    guild,
+    user: { id: "2" },
+    isButton: () => true,
+    customId: `sticksub:approve:${item.id}:17`,
+    channelId: "17",
+    message: {
+      id: "18",
+      edit: async (payload: unknown) => {
+        staffCard = payload;
+      },
+    },
+    client: {
+      users: {
+        send: async (user: string, payload: { content: string }) => {
+          dm.push({ user, content: payload.content });
+        },
+      },
+    },
+    deferReply: async () => undefined,
+    editReply: async () => undefined,
+  } as unknown as ButtonInteraction;
+  assert.equal(await handleGuildInteraction(approved, f.db, settings), true);
+  assert.match(JSON.stringify(staffCard), /승인 완료/);
+  assert.equal(dm[0]?.user, "3");
+  assert.match(dm[0]?.content ?? "", /승인됐어요.*\/subchannel join/);
   await assert.rejects(() => service.decide(guild, "2", item.id, true), /이미 처리/);
   assert.deepEqual(calls, [privateOverwrites("1", "7", "8")]);
   assert.deepEqual(
@@ -464,7 +493,8 @@ test("a deleted approval card can be replaced only by its applicant; stale decis
     },
   };
   const original = f.guild.channels.fetch.bind(f.guild.channels);
-  const fetch = (id?: string) => (id === approvalChannel.id ? approvalChannel : original(id));
+  const fetch = (id?: string) =>
+    id === approvalChannel.id ? approvalChannel : id === undefined ? original() : original(id);
   Object.assign(f.guild.channels, { fetch });
   const settings = {
     ...config,
