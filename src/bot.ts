@@ -20,7 +20,13 @@ import {
 } from "./features/community.js";
 import { handleMemo, MemoService, memoCommand } from "./features/memo.js";
 import { handlePowder, powderCommand } from "./features/powder.js";
-import { guildCommands, handleGuildInteraction, reconcilePunishments } from "./guild/index.js";
+import {
+  guildCommands,
+  handleGuildInteraction,
+  punishSpam,
+  reconcilePunishments,
+} from "./guild/index.js";
+import { SpamDetector } from "./guild/spam.js";
 import { openStore } from "./store.js";
 
 export const commands = [powderCommand, memoCommand, ...communityCommands, ...guildCommands];
@@ -53,6 +59,7 @@ export async function runBot(token: string, config: Config) {
   const db = openStore(config.database);
   const community = new CommunityStore(db, config.guildId);
   const memos = new MemoService(db, config.guildId);
+  const spam = config.autoModeration ? new SpamDetector() : undefined;
   const pending = new Set<Promise<void>>();
   let stopping = false;
   let reconciling = false;
@@ -147,9 +154,28 @@ export async function runBot(token: string, config: Config) {
   client.on(Events.GuildMemberAdd, (member) =>
     track(() => welcomeMessage(member, config), "welcome"),
   );
-  client.on(Events.MessageCreate, (message) =>
-    track(() => onMessage(message, community, config), "guild-message"),
-  );
+  client.on(Events.MessageCreate, (message) => {
+    track(() => onMessage(message, community, config), "guild-message");
+    if (
+      !spam ||
+      !message.inGuild() ||
+      message.guildId !== config.guildId ||
+      message.author.bot ||
+      message.webhookId ||
+      message.system ||
+      message.channelId === config.verificationChannelId ||
+      message.channelId === config.autoModeration?.quietChannelId
+    )
+      return;
+    const author = message.author.id;
+    const seconds = spam.observe(message.channelId, author, message.createdTimestamp);
+    if (seconds !== null)
+      track(async () => {
+        if (await punishSpam(message.guild, db, config, author, spam.duration(author, seconds))) {
+          spam.record(author);
+        }
+      }, "auto-moderation");
+  });
   client.on(Events.InteractionCreate, (interaction) =>
     track(async () => {
       if (

@@ -24,6 +24,8 @@ jobs:
         run: |
           docker buildx build --platform linux/arm64 --load --tag stickman:candidate .
           docker run --rm --platform linux/arm64 stickman:candidate --help
+          test "$(docker run --rm --platform linux/arm64 --entrypoint node stickman:candidate --version)" = v26.15.1
+          echo 'ARM64 runtime Node.js v26.15.1 verified'
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io

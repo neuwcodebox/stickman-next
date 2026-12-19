@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { ChannelType } from "discord.js";
 import { loadConfig, snowflake } from "../src/config.js";
-import { CommunityStore, experienceFor, isCafeWork } from "../src/features/community.js";
+import {
+  CommunityStore,
+  experienceFor,
+  isCafeWork,
+  legacyXpConfig,
+} from "../src/features/community.js";
 import { MemoService } from "../src/features/memo.js";
 import { lookupSave, powderReply } from "../src/features/powder.js";
 import { openStore } from "../src/store.js";
@@ -101,4 +107,17 @@ test("TPT contract validates inputs, endpoint, response and failure kinds", asyn
     (await lookupSave("1", async () => Response.json({ Name: "wrong schema" }))).kind,
     "unavailable",
   );
+});
+
+test("legacy XP channel names only resolve unique text channels; explicit IDs win", () => {
+  const config = { guildId: "1", database: ":memory:" };
+  const works = { id: "2", name: "작품", type: ChannelType.GuildText };
+  const other = { ...works, id: "3" };
+  assert.equal(legacyXpConfig(config, works, [works]).worksChannelId, "2");
+  assert.equal(legacyXpConfig(config, works, [works, other]).worksChannelId, undefined);
+  assert.equal(
+    legacyXpConfig({ ...config, worksChannelId: "4" }, works, [works]).worksChannelId,
+    "4",
+  );
+  assert.equal(legacyXpConfig(config, { ...works, name: "constructor" }, [works]), config);
 });

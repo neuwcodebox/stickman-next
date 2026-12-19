@@ -255,6 +255,32 @@ export async function handleCommunity(
   return true;
 }
 
+const legacyXpChannels = {
+  작품: "worksChannelId",
+  질문: "questionsChannelId",
+  일반: "generalChannelId",
+} as const;
+
+export function legacyXpConfig(
+  config: Config,
+  channel: { id: string; name: string; type: ChannelType },
+  channels: Iterable<{ name: string; type: ChannelType }>,
+): Config {
+  if (!Object.hasOwn(legacyXpChannels, channel.name)) return config;
+  const key = legacyXpChannels[channel.name as keyof typeof legacyXpChannels];
+  if (!key || config[key] || channel.type !== ChannelType.GuildText) return config;
+  let matches = 0;
+  for (const candidate of channels) {
+    if (
+      candidate.type === ChannelType.GuildText &&
+      candidate.name === channel.name &&
+      ++matches > 1
+    )
+      return config;
+  }
+  return matches === 1 ? { ...config, [key]: channel.id } : config;
+}
+
 export function experienceFor(message: Pick<Message, "content" | "channelId">, config: Config) {
   if (message.channelId === config.verificationChannelId) return 0;
   if (isCafeWork(message, config)) return 500;
@@ -280,8 +306,9 @@ export async function onMessage(message: Message, store: CommunityStore, config:
   )
     return;
   const guild = message.guild;
-  store.award(message.author.id, experienceFor(message, config));
-  if (isCafeWork(message, config)) await message.react("❤️").catch(() => undefined);
+  const xpConfig = legacyXpConfig(config, message.channel, guild.channels.cache.values());
+  store.award(message.author.id, experienceFor(message, xpConfig));
+  if (isCafeWork(message, xpConfig)) await message.react("❤️").catch(() => undefined);
   if (
     !message.content ||
     message.mentions.users.size ||

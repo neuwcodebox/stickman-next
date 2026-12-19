@@ -28,8 +28,17 @@ type Entry = {
   role_id: string | null;
   state: string;
 };
+type Adoption = { channel: TextChannel; role: Role; name: string };
 const view = PermissionFlagsBits.ViewChannel;
 const requestId = () => randomUUID();
+
+export function legacyChannelRole(
+  channelName: string,
+  roles: Iterable<{ id: string; name: string }>,
+) {
+  const candidates = [...roles].filter(({ name }) => name === `Sub-${channelName}`);
+  return candidates.length === 1 ? candidates[0]?.id : undefined;
+}
 
 export function normalizeChannelName(input: string): string {
   const name = input.trim().toLowerCase().replace(/\s+/gu, "-");
@@ -110,6 +119,14 @@ export class Subchannels {
       .prepare(
         "SELECT * FROM subchannel WHERE guild=? AND state IN ('creating','closing','needs_review') ORDER BY name",
       )
+      .all(guild.id) as Entry[];
+  }
+
+  async pending(guild: Guild, actor: string): Promise<Entry[]> {
+    this.scope(guild);
+    await requireStaff(guild, actor, this.config.staffRoleId);
+    return this.db
+      .prepare("SELECT * FROM subchannel WHERE guild=? AND state='pending' ORDER BY name,id")
       .all(guild.id) as Entry[];
   }
 
@@ -270,7 +287,12 @@ export class Subchannels {
     return result;
   }
 
-  async adopt(guild: Guild, actor: string, channelId: string, roleId: string) {
+  private async inspectAdoption(
+    guild: Guild,
+    actor: string,
+    channelId: string,
+    roleId: string,
+  ): Promise<Adoption | null> {
     const category = await this.category(guild);
     const moderator = await requireStaff(guild, actor, this.config.staffRoleId);
     const bot = await requireBotPermissions(guild, true);
@@ -286,13 +308,76 @@ export class Subchannels {
     await this.isolatedRole(guild, channel.id, role);
 
     const name = normalizeChannelName(channel.name);
+    const same = this.db
+      .prepare(
+        "SELECT id FROM subchannel WHERE guild=? AND channel_id=? AND role_id=? AND state='active'",
+      )
+      .get(guild.id, channel.id, role.id);
+    if (same) return null;
+    if (
+      this.db
+        .prepare(
+          "SELECT id FROM subchannel WHERE guild=? AND state<>'closed' AND (channel_id=? OR role_id=?)",
+        )
+        .get(guild.id, channel.id, role.id)
+    ) {
+      throw new GuildActionError("채널 또는 역할이 이미 다른 항목에 연결돼 있습니다.");
+    }
     this.checkName(guild, name);
+    return { channel, role, name };
+  }
+
+  private saveAdoption(guildId: string, actor: string, entry: Adoption) {
     this.db
       .prepare(
         "INSERT INTO subchannel (guild,id,name,topic,requester,channel_id,role_id,state) VALUES (?,?,?,?,?,?,?,'active')",
       )
-      .run(guild.id, requestId(), name, channel.topic ?? "", actor, channel.id, role.id);
+      .run(
+        guildId,
+        requestId(),
+        entry.name,
+        entry.channel.topic ?? "",
+        actor,
+        entry.channel.id,
+        entry.role.id,
+      );
+  }
+
+  async adopt(guild: Guild, actor: string, channelId: string, roleId: string) {
+    const entry = await this.inspectAdoption(guild, actor, channelId, roleId);
+    if (!entry) return "이미 연결된 채널과 역할입니다.";
+    this.saveAdoption(guild.id, actor, entry);
     return "기존 채널과 역할을 그대로 연결했습니다.";
+  }
+
+  async adoptLegacy(guild: Guild, actor: string, apply: boolean): Promise<string[]> {
+    const category = await this.category(guild);
+    const staff = await requireStaff(guild, actor, this.config.staffRoleId);
+    if (!staff.permissions.has(PermissionFlagsBits.ManageChannels)) {
+      throw new GuildActionError("채널 관리 권한이 필요합니다.");
+    }
+    const [channels, roles] = await Promise.all([guild.channels.fetch(), guild.roles.fetch()]);
+    const results: string[] = [];
+    for (const channel of channels.values()) {
+      if (channel?.type !== ChannelType.GuildText || channel.parentId !== category.id) continue;
+      const role = legacyChannelRole(channel.name, roles.values());
+      if (!role) {
+        results.push(`${channel.name}: 정확히 일치하는 기존 참가 역할 없음`);
+        continue;
+      }
+      try {
+        const entry = await this.inspectAdoption(guild, actor, channel.id, role);
+        if (!entry) results.push(`${channel.name}: 이미 연결됨`);
+        else {
+          if (apply) this.saveAdoption(guild.id, actor, entry);
+          results.push(`${channel.name}: ${apply ? "연결 완료" : "연결 가능"}`);
+        }
+      } catch (error) {
+        if (!(error instanceof GuildActionError)) throw error;
+        results.push(`${channel.name}: 건너뜀 (${error.message})`);
+      }
+    }
+    return results;
   }
 
   async close(guild: Guild, user: string, id: string) {
