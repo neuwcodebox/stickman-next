@@ -29,7 +29,7 @@ Node.js 26 LTS 위의 TypeScript 프로세스 하나가 discord.js Gateway 연�
 ## 기술 선택과 중요한 결정
 
 - **확정:** TypeScript, Discord Gateway, 단일 Node.js 서비스, 오라클 서버 배포 대상. Node.js 26 LTS·discord.js·SQLite는 이 구조의 채택 스택이다. 정확한 라이브러리 버전과 SQLite 드라이버는 대상 아키텍처에서 검증해 고정한다 (N1, N4).
-- **이관:** 백업이 있으면 원본 복사본에 대해 TypeScript 도구로 건식 검증 후 가져온다. .NET 바이너리의 문자열 인코딩·정수 범위·시간값을 원본 형식에 맞게 해석하고 Discord snowflake는 문자열로 유지한다. 별도 C# 도구는 만들지 않는다 (N3).
+- **이관:** 봇과 별도로 실행하는 TypeScript 로컬 CLI가 원본 폴더에서 SQLite로 직접 가져온다. 사전 검사와 적용은 동일 파서를 사용한다. 재실행과 롤백 계약, 포맷별 변환, Discord 설정 경계는 [이관 문서](MIGRATION.md)에 둔다 (N3).
 - **비목표:** 기존 Jint나 다른 실행기로 채팅/메모에서 코드를 실행하지 않는다. 서버 구조를 분리하는 대신 책임이 뚜렷한 모듈을 둔다 (N2).
 
 ## 실행 환경과 배포

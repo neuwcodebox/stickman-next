@@ -11,4 +11,5 @@ TPT & Logisim 커뮤니티의 Discord 봇 [Stickman](https://github.com/neuwcode
 - [원본 구현](docs/LEGACY.md): 기존 명령, 이벤트, 영속 데이터와 이관 시 주의점
 - [요구사항](docs/SPEC.md): 제공할 동작과 수용 기준
 - [기술 설계](docs/TECH.md): Discord·Powder Toy·저장소·배포 설계
+- [기존 데이터 이관](docs/MIGRATION.md): 옛 봇 폴더 그대로 가져오는 흐름과 복구 기준
 - [개발 계획](docs/PLAN.md): 구현 순서와 검증 기준
