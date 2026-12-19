@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import {
+  type ButtonInteraction,
   ChannelType,
   type ChatInputCommandInteraction,
+  DiscordAPIError,
   type Guild,
   OverwriteType,
   PermissionFlagsBits,
@@ -398,6 +400,7 @@ test("a legacy member's slash subchannel request stays in the original approval 
         isSendable: () => true,
         send: async (payload: (typeof published)[number]) => {
           published.push(payload);
+          return { id: "fixture-card" };
         },
       },
       deferReply: async () => undefined,
@@ -417,6 +420,142 @@ test("a legacy member's slash subchannel request stays in the original approval 
   } finally {
     f.db.close();
   }
+});
+
+test("a deleted approval card can be replaced only by its applicant; stale decisions do not act", async (t) => {
+  const f = fixture();
+  t.after(() => f.db.close());
+  const cards: { id: string; content: string; rejectId: string }[] = [];
+  const edited: unknown[] = [];
+  const dms: { user: string; content: string }[] = [];
+  const replies: string[] = [];
+  let lookup: "present" | "missing" | "error" = "present";
+  let dmBlocked = false;
+  type ApprovalPayload = {
+    content: string;
+    components: { toJSON(): { components: { custom_id: string }[] } }[];
+  };
+  const approvalChannel = {
+    id: "approval",
+    isSendable: () => true,
+    isTextBased: () => true,
+    messages: {
+      fetch: async () => {
+        if (lookup === "error") throw new Error("Discord unavailable");
+        if (lookup === "missing") {
+          throw new DiscordAPIError(
+            { message: "Unknown Message", code: 10008 },
+            10008,
+            404,
+            "GET",
+            "",
+            {},
+          );
+        }
+        return cards.at(-1);
+      },
+    },
+    send: async (payload: ApprovalPayload) => {
+      const rejectId = payload.components[0]?.toJSON().components[1]?.custom_id;
+      assert.ok(rejectId);
+      const card = { id: String(cards.length + 1), content: payload.content, rejectId };
+      cards.push(card);
+      return card;
+    },
+  };
+  const original = f.guild.channels.fetch.bind(f.guild.channels);
+  const fetch = (id?: string) => (id === approvalChannel.id ? approvalChannel : original(id));
+  Object.assign(f.guild.channels, { fetch });
+  const settings = {
+    ...config,
+    subchannelCategoryId: "9",
+    subchannelApprovalChannelId: "approval",
+  };
+  const shared = {
+    guild: f.guild,
+    deferReply: async () => undefined,
+    editReply: async (payload: { content: string }) => {
+      replies.push(payload.content);
+    },
+  };
+  const request = (user: string) =>
+    handleGuildInteraction(
+      {
+        ...shared,
+        commandName: "subchannel",
+        user: { id: user },
+        isButton: () => false,
+        options: {
+          getSubcommand: () => "request",
+          getString: (name: string) => (name === "name" ? "test" : "topic"),
+        },
+      } as unknown as ChatInputCommandInteraction,
+      f.db,
+      settings,
+    );
+  const reject = (card: (typeof cards)[number], user = "2") =>
+    handleGuildInteraction(
+      {
+        ...shared,
+        user: { id: user },
+        customId: card.rejectId,
+        channelId: "approval",
+        isButton: () => true,
+        message: { ...card, edit: async (payload: unknown) => edited.push(payload) },
+        client: {
+          users: {
+            send: async (user: string, payload: { content: string }) => {
+              if (dmBlocked) throw new Error("DM blocked");
+              dms.push({ user, content: payload.content });
+            },
+          },
+        },
+      } as unknown as ButtonInteraction,
+      f.db,
+      settings,
+    );
+
+  await request("3");
+  await request("3");
+  assert.equal(cards.length, 1);
+  assert.match(replies.at(-1) ?? "", /승인 대기 중/);
+  lookup = "error";
+  await request("3");
+  assert.equal(cards.length, 1);
+  assert.match(replies.at(-1) ?? "", /확인할 수 없어요/);
+  lookup = "missing";
+  await request("4");
+  assert.equal(cards.length, 1);
+  assert.match(replies.at(-1) ?? "", /이미 사용 중이거나 신청/);
+  await request("3");
+  assert.equal(cards.length, 2);
+  const [oldCard, replacement] = cards;
+  assert.ok(oldCard && replacement);
+  await reject(oldCard);
+  assert.match(replies.at(-1) ?? "", /이미 처리/);
+  await reject(replacement, "4");
+  assert.match(replies.at(-1) ?? "", /스태프 역할/);
+  assert.equal(dms.length, 0);
+  await reject(replacement);
+  assert.equal(edited.length, 1);
+  assert.match(JSON.stringify(edited[0]), /거절 완료/);
+  assert.match(JSON.stringify(edited[0]), /"components":\[\]/);
+  assert.equal(dms[0]?.user, "3");
+  assert.match(dms[0]?.content ?? "", /거절됐어요/);
+  await reject(replacement);
+  assert.equal(dms.length, 1);
+
+  await request("3");
+  const latest = cards.at(-1);
+  assert.ok(latest);
+  dmBlocked = true;
+  await reject(latest);
+  assert.equal(edited.length, 2);
+  assert.match(replies.at(-1) ?? "", /신청자에게 DM을 보내지 못했어요/);
+  assert.equal(
+    f.db.prepare("SELECT COUNT(*) AS n FROM subchannel WHERE state='pending'").get()?.n,
+    0,
+  );
 });
 
 test("automatic moderation keeps configured staff and Discord permission holders exempt", async () => {
