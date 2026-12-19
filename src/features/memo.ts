@@ -22,8 +22,6 @@ const revisionOf = (value: unknown) => value as MemoRow | undefined;
 type Recent = { title: string; revision: number; updated_at: string };
 
 export class MemoService {
-  private readonly recent: Recent[] = [];
-
   constructor(
     private readonly db: DatabaseSync,
     private readonly guild: string,
@@ -63,7 +61,7 @@ export class MemoService {
     mode: "set" | "append" | "append-line" | "delete" | "restore",
     from?: number,
   ) {
-    const written = transaction(this.db, () => {
+    return transaction(this.db, () => {
       const current = this.current(title);
       let deleted = 0;
       switch (mode) {
@@ -77,7 +75,7 @@ export class MemoService {
           this.db
             .prepare("UPDATE memo SET deleted=1 WHERE guild=? AND title=?")
             .run(this.guild, title);
-          return { title, revision: current.revision, updated_at: current.updated_at };
+          return current.revision;
         case "restore": {
           if (!current) return null;
           const prior =
@@ -109,17 +107,17 @@ export class MemoService {
         ON CONFLICT(guild,title) DO UPDATE SET revision=excluded.revision, deleted=excluded.deleted,
           body=excluded.body, updated_at=excluded.updated_at`)
         .run(this.guild, title, next, deleted, body, now);
-      return { title, revision: next, updated_at: now };
+      return next;
     });
-    if (written && mode !== "delete") {
-      this.recent.push(written);
-      if (this.recent.length > 20) this.recent.shift();
-    }
-    return written?.revision ?? null;
   }
 
   list(phrase: string, recent: boolean): Recent[] {
-    if (recent) return [...this.recent];
+    if (recent) {
+      return this.db
+        .prepare(`SELECT title, revision, updated_at FROM memo
+        WHERE guild=? AND deleted=0 ORDER BY updated_at DESC, title LIMIT 20`)
+        .all(this.guild) as Recent[];
+    }
     return this.db
       .prepare(`SELECT title, revision, updated_at FROM memo
       WHERE guild=? AND deleted=0 AND instr(title, ?) > 0
