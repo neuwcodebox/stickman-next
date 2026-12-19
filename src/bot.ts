@@ -1,4 +1,4 @@
-import { randomInt, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { rmSync, writeFileSync } from "node:fs";
 import {
   ActivityType,
@@ -20,6 +20,7 @@ import {
 } from "./features/community.js";
 import { handleMemo, MemoService, memoCommand } from "./features/memo.js";
 import { handlePowder, powderCommand } from "./features/powder.js";
+import { presenceDelayMs, selectPresence } from "./features/presence.js";
 import {
   guildCommands,
   handleGuildInteraction,
@@ -27,7 +28,7 @@ import {
   reconcilePunishments,
 } from "./guild/index.js";
 import { SpamDetector } from "./guild/spam.js";
-import { openStore } from "./store.js";
+import { openStore, transaction } from "./store.js";
 
 export const commands = [powderCommand, memoCommand, ...communityCommands, ...guildCommands];
 
@@ -59,7 +60,20 @@ export async function runBot(token: string, config: Config) {
   const db = openStore(config.database);
   const community = new CommunityStore(db, config.guildId);
   const memos = new MemoService(db, config.guildId);
-  const spam = config.autoModeration ? new SpamDetector() : undefined;
+  const reset = config.autoModeration
+    ? db.prepare("SELECT last_sunday FROM moderation_clock WHERE guild=?").get(config.guildId)
+    : undefined;
+  const spam = config.autoModeration
+    ? new SpamDetector(typeof reset?.last_sunday === "string" ? reset.last_sunday : undefined)
+    : undefined;
+  if (spam) {
+    const rows = db
+      .prepare(
+        "SELECT user, count FROM punishment WHERE guild=? AND state IN ('active','applying','releasing')",
+      )
+      .all(config.guildId);
+    for (const row of rows) spam.restore(String(row.user), Number(row.count));
+  }
   const pending = new Set<Promise<void>>();
   let stopping = false;
   let reconciling = false;
@@ -87,9 +101,10 @@ export async function runBot(token: string, config: Config) {
   }
 
   function updatePresence() {
-    if (stopping || !client.isReady()) return;
-    const items = community.presence().filter((text) => text.trim());
-    const text = items.length ? items[randomInt(items.length)] : undefined;
+    if (stopping) return;
+    presence = setTimeout(updatePresence, presenceDelayMs());
+    if (!client.isReady()) return;
+    const text = selectPresence(community.presence());
     client.user.setPresence({
       activities: text ? [{ name: text.slice(0, 128), type: ActivityType.Playing }] : [],
     });
@@ -99,6 +114,14 @@ export async function runBot(token: string, config: Config) {
     if (reconciling || !client.isReady()) return;
     const guild = client.guilds.cache.get(config.guildId);
     if (!guild) return;
+    const sunday = spam?.resetIfSunday(new Date());
+    if (sunday)
+      transaction(db, () => {
+        db.prepare("UPDATE punishment SET count=0 WHERE guild=?").run(guild.id);
+        db.prepare(
+          "INSERT INTO moderation_clock VALUES (?, ?) ON CONFLICT(guild) DO UPDATE SET last_sunday=excluded.last_sunday",
+        ).run(guild.id, sunday);
+      });
     track(async () => {
       reconciling = true;
       try {
@@ -114,7 +137,7 @@ export async function runBot(token: string, config: Config) {
     if (shutdownTask) return shutdownTask;
     stopping = true;
     clearInterval(tick);
-    clearInterval(presence);
+    clearTimeout(presence);
     clearInterval(heartbeat);
     shutdownTask = (async () => {
       await client.destroy();
@@ -147,8 +170,7 @@ export async function runBot(token: string, config: Config) {
     if (config.readyFile) heartbeat = setInterval(updateHeartbeat, 10_000);
     reconcile();
     updatePresence();
-    tick = setInterval(reconcile, 5000);
-    presence = setInterval(updatePresence, 15 * 60 * 1000);
+    tick = setInterval(reconcile, 1000);
   });
 
   client.on(Events.GuildMemberAdd, (member) =>
@@ -168,12 +190,10 @@ export async function runBot(token: string, config: Config) {
     )
       return;
     const author = message.author.id;
-    const seconds = spam.observe(message.channelId, author, message.createdTimestamp);
-    if (seconds !== null)
+    const penalty = spam.observe(message.channelId, author, message.createdTimestamp);
+    if (penalty)
       track(async () => {
-        if (await punishSpam(message.guild, db, config, author, spam.duration(author, seconds))) {
-          spam.record(author);
-        }
+        await punishSpam(message.guild, db, config, author, penalty);
       }, "auto-moderation");
   });
   client.on(Events.InteractionCreate, (interaction) =>
@@ -188,7 +208,7 @@ export async function runBot(token: string, config: Config) {
         if (!interaction.isChatInputCommand()) return;
         if (interaction.commandName === "id") await handlePowder(interaction);
         else if (interaction.commandName === "memo") await handleMemo(interaction, memos, config);
-        else await handleCommunity(interaction, community, config);
+        else await handleCommunity(interaction, community);
       } catch (error) {
         const id = randomUUID().slice(0, 8);
         console.error(`[interaction:${id}] ${safeErrorTag(error)}`);

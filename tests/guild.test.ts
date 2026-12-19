@@ -1,8 +1,15 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { ChannelType, type Guild, OverwriteType, PermissionFlagsBits } from "discord.js";
+import {
+  ChannelType,
+  type ChatInputCommandInteraction,
+  type Guild,
+  OverwriteType,
+  PermissionFlagsBits,
+} from "discord.js";
 import type { Config } from "../src/config.js";
+import { additionalMemberIds, handleGuildInteraction } from "../src/guild/index.js";
 import { Moderation } from "../src/guild/moderation.js";
 import { normalizeChannelName, privateOverwrites, Subchannels } from "../src/guild/subchannels.js";
 
@@ -23,16 +30,28 @@ function fixture() {
     comparePositionTo: (role: { position: number }) => position - role.position,
     position,
   });
+  const deletedRoles: string[] = [];
+  const deletedChannels: string[] = [];
   const roles = new Map([
     ["11", { ...rank(1), id: "11", editable: true }],
     ["13", { ...rank(1), id: "13", editable: true }],
     [
       "14",
-      { ...rank(1), id: "14", name: "Sub-room", editable: true, permissions: { bitfield: 0n } },
+      {
+        ...rank(1),
+        id: "14",
+        name: "Sub-room",
+        editable: true,
+        permissions: { bitfield: 0n },
+        delete: async () => {
+          deletedRoles.push("14");
+        },
+      },
     ],
   ]);
   const actorRoles = new Set(["12"]);
   const targetRoles = new Set(["11"]);
+  const targetPermissions = new Set<bigint>();
   let calls = 0;
   let fail = false;
   const makeMember = (id: string, position: number, cache: Set<string>) => ({
@@ -40,7 +59,10 @@ function fixture() {
     user: { bot: false },
     guild: { ownerId: "42" },
     manageable: true,
-    permissions: { has: (p: bigint) => id === "2" && p === PermissionFlagsBits.ManageChannels },
+    permissions: {
+      has: (p: bigint) =>
+        id === "2" ? p === PermissionFlagsBits.ManageChannels : targetPermissions.has(p),
+    },
     roles: {
       cache,
       highest: rank(position),
@@ -72,6 +94,9 @@ function fixture() {
         name: "room",
         topic: "기존 채널",
         parentId: "9",
+        delete: async () => {
+          deletedChannels.push("10");
+        },
         type: ChannelType.GuildText,
         permissionOverwrites: {
           cache: Object.assign(overwrites, {
@@ -103,6 +128,23 @@ function fixture() {
     guild,
     actorRoles,
     targetRoles,
+    targetPermissions,
+    deletedRoles,
+    deletedChannels,
+    addDenyOnlyOverwrite: () => {
+      channelMap.set("20", {
+        id: "20",
+        type: ChannelType.GuildText,
+        permissionOverwrites: {
+          cache: new Map([
+            [
+              "14",
+              { allow: { bitfield: 0n }, deny: { bitfield: PermissionFlagsBits.ViewChannel } },
+            ],
+          ]),
+        },
+      });
+    },
     calls: () => calls,
     fail: () => {
       fail = true;
@@ -251,18 +293,22 @@ test("staff approval creates the channel private in the initial request; duplica
 test("automatic spam action requires enablement and never changes staff roles", async () => {
   const f = fixture();
   try {
-    assert.equal(await new Moderation(f.db, config).punishSpam(f.guild, "3", 10), false);
+    assert.equal(
+      await new Moderation(f.db, config).punishSpam(f.guild, "3", { seconds: 10, count: 1 }),
+      false,
+    );
     const moderation = new Moderation(f.db, {
       ...config,
       autoModeration: { quietChannelId: "99" },
     });
     f.targetRoles.add("12");
-    assert.equal(await moderation.punishSpam(f.guild, "3", 10), false);
+    assert.equal(await moderation.punishSpam(f.guild, "3", { seconds: 10, count: 1 }), false);
     assert.equal(f.calls(), 0);
     f.targetRoles.delete("12");
-    assert.equal(await moderation.punishSpam(f.guild, "3", 10), true);
+    assert.equal(await moderation.punishSpam(f.guild, "3", { seconds: 10, count: 1 }), true);
     assert.equal(f.targetRoles.has("13"), true);
-    assert.equal(await moderation.punishSpam(f.guild, "3", 10), false);
+    assert.equal(await moderation.punishSpam(f.guild, "3", { seconds: 24, count: 2 }), true);
+    assert.equal(f.db.prepare("SELECT count FROM punishment WHERE user='3'").get()?.count, 2);
   } finally {
     f.db.close();
   }
@@ -294,5 +340,129 @@ test("staff can review queued requests even when there is no approval channel", 
     assert.deepEqual(await subchannels.pending(f.guild, "2"), []);
   } finally {
     f.db.close();
+  }
+});
+
+test("legacy welcome can accept a batch of member mentions beyond the slash picker options", () => {
+  const ids = Array.from({ length: 9 }, (_, index) => `12345678901234567${index}`);
+  assert.deepEqual(additionalMemberIds(ids.map((id) => `<@${id}>`).join(", ")), ids);
+  assert.deepEqual(additionalMemberIds(`<@!${ids[0]}> ${ids[0]}`), [ids[0]]);
+  assert.throws(() => additionalMemberIds("@everyone"), /Discord ID/);
+});
+
+test("legacy staff can replace the end time of an already suspended member", async () => {
+  const f = fixture();
+  const moderation = new Moderation(f.db, config);
+  try {
+    await moderation.punish(f.guild, "2", "3", 15);
+    const operations = f.calls();
+    await moderation.punish(f.guild, "2", "3", null);
+    const state = f.db.prepare("SELECT until,state FROM punishment WHERE user='3'").get();
+    assert.equal(state?.until, null);
+    assert.equal(state?.state, "active");
+    assert.equal(f.calls(), operations);
+  } finally {
+    f.db.close();
+  }
+});
+
+test("a legacy member's slash subchannel request stays in the original approval channel", async () => {
+  const f = fixture();
+  try {
+    const published: Array<{
+      allowedMentions: { roles: string[] };
+      content: string;
+      components: unknown[];
+    }> = [];
+    const replies: string[] = [];
+    const request = {
+      guild: f.guild,
+      user: { id: "3" },
+      commandName: "subchannel",
+      isButton: () => false,
+      options: {
+        getSubcommand: () => "request",
+        getString: (name: string) => (name === "name" ? "testing" : "Topic @everyone"),
+      },
+      channel: {
+        id: "123456789012345678",
+        isSendable: () => true,
+        send: async (payload: (typeof published)[number]) => {
+          published.push(payload);
+        },
+      },
+      deferReply: async () => undefined,
+      editReply: async (payload: { content: string }) => {
+        replies.push(payload.content);
+      },
+    } as unknown as ChatInputCommandInteraction;
+    const settings = { ...config, subchannelCategoryId: "9" };
+    assert.equal(await handleGuildInteraction(request, f.db, settings), true);
+    assert.deepEqual(published[0]?.allowedMentions.roles, ["12"]);
+    assert.match(published[0]?.content ?? "", /<@&12>.*testing/);
+    assert.match(
+      JSON.stringify(published[0]?.components),
+      /sticksub:approve:[^"]+:123456789012345678/,
+    );
+    assert.match(replies[0] ?? "", /승인 후/);
+  } finally {
+    f.db.close();
+  }
+});
+
+test("automatic moderation keeps configured staff and Discord permission holders exempt", async () => {
+  const f = fixture();
+  try {
+    const moderation = new Moderation(f.db, {
+      ...config,
+      autoModeration: { quietChannelId: "99" },
+    });
+    for (const permission of [
+      PermissionFlagsBits.Administrator,
+      PermissionFlagsBits.ManageGuild,
+      PermissionFlagsBits.ManageRoles,
+    ]) {
+      f.targetPermissions.add(permission);
+      assert.equal(await moderation.punishSpam(f.guild, "3", { seconds: 5, count: 1 }), false);
+      f.targetPermissions.delete(permission);
+    }
+    assert.equal(f.calls(), 0);
+  } finally {
+    f.db.close();
+  }
+});
+
+test("closing a legacy channel removes only a role isolated from other allow and deny rules", async () => {
+  for (const shared of [false, true]) {
+    const f = fixture();
+    try {
+      const service = new Subchannels(f.db, { ...config, subchannelCategoryId: "9" });
+      await service.adopt(f.guild, "2", "10", "14");
+      if (shared) f.addDenyOnlyOverwrite();
+      const entry = service.lookup(f.guild, "room");
+      await service.close(f.guild, "2", entry.id);
+      assert.deepEqual(f.deletedChannels, ["10"]);
+      assert.deepEqual(f.deletedRoles, shared ? [] : ["14"]);
+    } finally {
+      f.db.close();
+    }
+  }
+});
+
+test("automatic spam penalties never shorten a staff suspension", async () => {
+  for (const duration of [null, 1800]) {
+    const f = fixture();
+    try {
+      const service = new Moderation(f.db, {
+        ...config,
+        autoModeration: { quietChannelId: "99" },
+      });
+      await service.punish(f.guild, "2", "3", duration);
+      const saved = f.db.prepare("SELECT until FROM punishment WHERE user='3'").get()?.until;
+      await service.punishSpam(f.guild, "3", { seconds: 5, count: 1 });
+      assert.equal(f.db.prepare("SELECT until FROM punishment WHERE user='3'").get()?.until, saved);
+    } finally {
+      f.db.close();
+    }
   }
 });

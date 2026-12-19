@@ -141,10 +141,7 @@ export class Subchannels {
 
   async decide(guild: Guild, actor: string, id: string, approve: boolean) {
     const category = await this.category(guild);
-    const moderator = await requireStaff(guild, actor, this.config.staffRoleId);
-    if (approve && !moderator.permissions.has(PermissionFlagsBits.ManageChannels)) {
-      throw new GuildActionError("채널을 승인하려면 채널 관리 권한이 필요합니다.");
-    }
+    await requireStaff(guild, actor, this.config.staffRoleId);
     const item = this.find(guild.id, id);
     if (item.state !== "pending") throw new GuildActionError("이미 처리된 신청입니다.");
     if (!approve) {
@@ -382,26 +379,26 @@ export class Subchannels {
 
   async close(guild: Guild, user: string, id: string) {
     const category = await this.category(guild);
-    const actor = await requireStaff(guild, user, this.config.staffRoleId);
+    await requireStaff(guild, user, this.config.staffRoleId);
     const bot = await requireBotPermissions(guild, true);
     const item = this.find(guild.id, id);
     const role = await manageableRole(guild, item.role_id ?? undefined);
-    if (
-      !actor.permissions.has(PermissionFlagsBits.ManageChannels) ||
-      (actor.id !== guild.ownerId && actor.roles.highest.comparePositionTo(role) <= 0)
-    ) {
-      throw new GuildActionError("채널과 역할을 삭제할 권한이 없습니다.");
-    }
     const channel = await this.channel(guild, item.channel_id, role.id, category.id, bot.id);
+    const legacyRole = role.name === `Sub-${item.name}`;
+    const currentRole = role.name === `stickman-${item.name}` && this.createdByBot(guild.id, id);
+    const deleteRole =
+      (legacyRole || currentRole) && (await this.roleIsolated(guild, channel.id, role, true));
     this.claim(guild.id, id, "active", "closing");
     try {
       await channel.delete("Confirmed Stickman subchannel closure");
-      // Existing roles may be shared by other resources; never delete an adopted role.
-      if (role.name === `stickman-${item.name}` && this.createdByBot(guild.id, id)) {
+      // Use the original channel-to-role contract only after verifying it has no other use.
+      if (deleteRole) {
         await role.delete("Confirmed Stickman subchannel closure");
       }
       this.claim(guild.id, id, "closing", "closed");
-      return "채널을 폐쇄했습니다.";
+      return (legacyRole || currentRole) && !deleteRole
+        ? "채널을 폐쇄했습니다. 참가 역할은 다른 권한에 쓰여 유지했습니다."
+        : "채널을 폐쇄했습니다.";
     } catch {
       this.review(guild.id, id);
       throw new GuildActionError(
@@ -417,21 +414,28 @@ export class Subchannels {
   }
 
   private async isolatedRole(guild: Guild, channelId: string, role: Role) {
+    if (!(await this.roleIsolated(guild, channelId, role, false))) {
+      throw new GuildActionError("참가 역할이 다른 권한도 부여하고 있어 사용할 수 없습니다.");
+    }
+  }
+
+  private async roleIsolated(guild: Guild, channelId: string, role: Role, includeDenies: boolean) {
     if (
       [this.config.memberRoleId, this.config.staffRoleId, this.config.punishRoleId].includes(
         role.id,
       ) ||
-      role.permissions.bitfield !== 0n ||
-      (await guild.channels.fetch()).some(
-        (candidate) =>
-          candidate !== null &&
-          candidate.id !== channelId &&
-          "permissionOverwrites" in candidate &&
-          (candidate.permissionOverwrites.cache.get(role.id)?.allow.bitfield ?? 0n) !== 0n,
-      )
-    ) {
-      throw new GuildActionError("참가 역할이 다른 권한도 부여하고 있어 사용할 수 없습니다.");
-    }
+      role.permissions.bitfield !== 0n
+    )
+      return false;
+    return !(await guild.channels.fetch()).some((candidate) => {
+      if (!candidate || candidate.id === channelId || !("permissionOverwrites" in candidate))
+        return false;
+      const overwrite = candidate.permissionOverwrites.cache.get(role.id);
+      return (
+        (overwrite?.allow.bitfield ?? 0n) !== 0n ||
+        (includeDenies && (overwrite?.deny.bitfield ?? 0n) !== 0n)
+      );
+    });
   }
 
   private scope(guild: Guild) {
