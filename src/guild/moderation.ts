@@ -115,7 +115,7 @@ export class Moderation {
         )
           return "";
         const old = this.db
-          .prepare("SELECT state, count FROM punishment WHERE guild=? AND user=?")
+          .prepare("SELECT state, until, count FROM punishment WHERE guild=? AND user=?")
           .get(guild.id, user);
         if (seconds !== null && (!Number.isSafeInteger(seconds) || seconds < 0))
           throw new GuildActionError("정지 시간은 0 이상의 정수(초)여야 합니다.");
@@ -125,9 +125,12 @@ export class Moderation {
           target.roles.cache.has(stopped.id) &&
           !target.roles.cache.has(regular.id)
         ) {
+          const existing = typeof old.until === "string" ? old.until : null;
+          const deadline =
+            actor || (existing !== null && until !== null && until > existing) ? until : existing;
           this.db
             .prepare("UPDATE punishment SET until=?,count=? WHERE guild=? AND user=?")
-            .run(until, actor ? Number(old.count ?? 0) : strike, guild.id, user);
+            .run(deadline, actor ? Number(old.count ?? 0) : strike, guild.id, user);
           return "정지 시간을 갱신했습니다.";
         }
         if (old || !target.roles.cache.has(regular.id) || target.roles.cache.has(stopped.id)) {

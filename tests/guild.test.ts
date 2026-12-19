@@ -448,3 +448,21 @@ test("closing a legacy channel removes only a role isolated from other allow and
     }
   }
 });
+
+test("automatic spam penalties never shorten a staff suspension", async () => {
+  for (const duration of [null, 1800]) {
+    const f = fixture();
+    try {
+      const service = new Moderation(f.db, {
+        ...config,
+        autoModeration: { quietChannelId: "99" },
+      });
+      await service.punish(f.guild, "2", "3", duration);
+      const saved = f.db.prepare("SELECT until FROM punishment WHERE user='3'").get()?.until;
+      await service.punishSpam(f.guild, "3", { seconds: 5, count: 1 });
+      assert.equal(f.db.prepare("SELECT until FROM punishment WHERE user='3'").get()?.until, saved);
+    } finally {
+      f.db.close();
+    }
+  }
+});
