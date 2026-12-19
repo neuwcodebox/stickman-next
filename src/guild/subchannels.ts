@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import {
   ChannelType,
   type Guild,
+  type GuildBasedChannel,
   OverwriteType,
   PermissionFlagsBits,
   type Role,
@@ -303,7 +304,10 @@ export class Subchannels {
     }
     const channel = await this.channel(guild, channelId, roleId, category.id, bot.id);
     await this.isolatedRole(guild, channel.id, role);
+    return this.newMapping(guild, channel, role);
+  }
 
+  private newMapping(guild: Guild, channel: TextChannel, role: Role): Adoption | null {
     const name = normalizeChannelName(channel.name);
     const same = this.db
       .prepare(
@@ -377,6 +381,48 @@ export class Subchannels {
     return results;
   }
 
+  async restoreLegacy(guild: Guild): Promise<{ name: string; topic: string }[]> {
+    if (!this.config.subchannelCategoryId) return [];
+    const category = await this.category(guild);
+    const [channels, roles, bot] = await Promise.all([
+      guild.channels.fetch(),
+      guild.roles.fetch(),
+      guild.members.fetchMe({ force: true }),
+    ]);
+    const listedOnly: { name: string; topic: string }[] = [];
+    for (const candidate of channels.values()) {
+      if (candidate?.type !== ChannelType.GuildText || candidate.parentId !== category.id) continue;
+      const roleId = legacyChannelRole(candidate.name, roles.values());
+      const role = roleId ? roles.get(roleId) : undefined;
+      if (
+        !role ||
+        [this.config.memberRoleId, this.config.staffRoleId, this.config.punishRoleId].includes(
+          role.id,
+        )
+      )
+        continue;
+      try {
+        const channel = this.checkedChannel(guild, candidate, role.id, category.id, bot.id);
+        const entry = this.newMapping(guild, channel, role);
+        if (!entry) continue;
+        if (
+          role.editable &&
+          !role.managed &&
+          this.roleHasSafeScope(guild, channel.id, role, true, channels.values())
+        ) {
+          // This writes only the local map; no Discord API action changes permission overwrites or roles.
+          this.saveAdoption(guild.id, bot.id, entry);
+        } else {
+          listedOnly.push({ name: entry.name, topic: channel.topic ?? "" });
+        }
+      } catch (error) {
+        if (!(error instanceof GuildActionError)) throw error;
+        // A name or mapping that conflicts with existing state is not guessed or overwritten.
+      }
+    }
+    return listedOnly;
+  }
+
   async close(guild: Guild, user: string, id: string) {
     const category = await this.category(guild);
     await requireStaff(guild, user, this.config.staffRoleId);
@@ -420,22 +466,41 @@ export class Subchannels {
   }
 
   private async roleIsolated(guild: Guild, channelId: string, role: Role, includeDenies: boolean) {
+    return this.roleHasSafeScope(
+      guild,
+      channelId,
+      role,
+      includeDenies,
+      (await guild.channels.fetch()).values(),
+    );
+  }
+
+  private roleHasSafeScope(
+    guild: Guild,
+    channelId: string,
+    role: Role,
+    includeDenies: boolean,
+    candidates: Iterable<GuildBasedChannel | null>,
+  ) {
+    const everyone = guild.roles.everyone?.permissions.bitfield ?? 0n;
     if (
       [this.config.memberRoleId, this.config.staffRoleId, this.config.punishRoleId].includes(
         role.id,
       ) ||
-      role.permissions.bitfield !== 0n
+      (role.permissions.bitfield & ~everyone) !== 0n
     )
       return false;
-    return !(await guild.channels.fetch()).some((candidate) => {
-      if (!candidate || candidate.id === channelId || !("permissionOverwrites" in candidate))
-        return false;
+    for (const candidate of candidates) {
+      if (!candidate || !("permissionOverwrites" in candidate)) continue;
       const overwrite = candidate.permissionOverwrites.cache.get(role.id);
-      return (
-        (overwrite?.allow.bitfield ?? 0n) !== 0n ||
-        (includeDenies && (overwrite?.deny.bitfield ?? 0n) !== 0n)
-      );
-    });
+      const allow = overwrite?.allow.bitfield ?? 0n;
+      if (candidate.id === channelId) {
+        if ((allow & ~view) !== 0n) return false;
+      } else if (allow !== 0n || (includeDenies && (overwrite?.deny.bitfield ?? 0n) !== 0n)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private scope(guild: Guild) {
@@ -460,6 +525,16 @@ export class Subchannels {
     botId: string,
   ): Promise<TextChannel> {
     const channel = id ? await guild.channels.fetch(id, { force: true }) : null;
+    return this.checkedChannel(guild, channel, roleId, categoryId, botId);
+  }
+
+  private checkedChannel(
+    guild: Guild,
+    channel: GuildBasedChannel | null,
+    roleId: string,
+    categoryId: string,
+    botId: string,
+  ): TextChannel {
     if (channel?.type !== ChannelType.GuildText || channel.parentId !== categoryId) {
       throw new GuildActionError("매핑된 채널이 지정 카테고리에 없습니다.");
     }

@@ -26,6 +26,7 @@ import {
   handleGuildInteraction,
   punishSpam,
   reconcilePunishments,
+  restoreLegacySubchannels,
 } from "./guild/index.js";
 import { SpamDetector } from "./guild/spam.js";
 import { openStore, transaction } from "./store.js";
@@ -159,7 +160,8 @@ export async function runBot(token: string, config: Config) {
 
   client.on(Events.Error, (error) => console.error("[gateway]", safeErrorTag(error)));
   client.once(Events.ClientReady, () => {
-    if (!client.guilds.cache.has(config.guildId)) {
+    const guild = client.guilds.cache.get(config.guildId);
+    if (!guild) {
       console.error("설정한 길드에 봇이 초대되지 않았어요.");
       process.exitCode = 1;
       signal();
@@ -168,6 +170,9 @@ export async function runBot(token: string, config: Config) {
     console.log("Stickman ready.");
     updateHeartbeat();
     if (config.readyFile) heartbeat = setInterval(updateHeartbeat, 10_000);
+    track(async () => {
+      await restoreLegacySubchannels(guild, db, config);
+    }, "legacy-subchannels");
     reconcile();
     updatePresence();
     tick = setInterval(reconcile, 1000);
