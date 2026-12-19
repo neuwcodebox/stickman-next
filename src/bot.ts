@@ -101,12 +101,13 @@ export async function runBot(token: string, config: Config) {
   }
 
   function updatePresence() {
-    if (stopping || !client.isReady()) return;
+    if (stopping) return;
+    presence = setTimeout(updatePresence, presenceDelayMs());
+    if (!client.isReady()) return;
     const text = selectPresence(community.presence());
     client.user.setPresence({
       activities: text ? [{ name: text.slice(0, 128), type: ActivityType.Playing }] : [],
     });
-    presence = setTimeout(updatePresence, presenceDelayMs());
   }
 
   function reconcile() {

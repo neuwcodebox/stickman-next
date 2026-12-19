@@ -30,12 +30,23 @@ function fixture() {
     comparePositionTo: (role: { position: number }) => position - role.position,
     position,
   });
+  const deletedRoles: string[] = [];
+  const deletedChannels: string[] = [];
   const roles = new Map([
     ["11", { ...rank(1), id: "11", editable: true }],
     ["13", { ...rank(1), id: "13", editable: true }],
     [
       "14",
-      { ...rank(1), id: "14", name: "Sub-room", editable: true, permissions: { bitfield: 0n } },
+      {
+        ...rank(1),
+        id: "14",
+        name: "Sub-room",
+        editable: true,
+        permissions: { bitfield: 0n },
+        delete: async () => {
+          deletedRoles.push("14");
+        },
+      },
     ],
   ]);
   const actorRoles = new Set(["12"]);
@@ -83,6 +94,9 @@ function fixture() {
         name: "room",
         topic: "기존 채널",
         parentId: "9",
+        delete: async () => {
+          deletedChannels.push("10");
+        },
         type: ChannelType.GuildText,
         permissionOverwrites: {
           cache: Object.assign(overwrites, {
@@ -115,6 +129,22 @@ function fixture() {
     actorRoles,
     targetRoles,
     targetPermissions,
+    deletedRoles,
+    deletedChannels,
+    addDenyOnlyOverwrite: () => {
+      channelMap.set("20", {
+        id: "20",
+        type: ChannelType.GuildText,
+        permissionOverwrites: {
+          cache: new Map([
+            [
+              "14",
+              { allow: { bitfield: 0n }, deny: { bitfield: PermissionFlagsBits.ViewChannel } },
+            ],
+          ]),
+        },
+      });
+    },
     calls: () => calls,
     fail: () => {
       fail = true;
@@ -399,5 +429,22 @@ test("automatic moderation keeps configured staff and Discord permission holders
     assert.equal(f.calls(), 0);
   } finally {
     f.db.close();
+  }
+});
+
+test("closing a legacy channel removes only a role isolated from other allow and deny rules", async () => {
+  for (const shared of [false, true]) {
+    const f = fixture();
+    try {
+      const service = new Subchannels(f.db, { ...config, subchannelCategoryId: "9" });
+      await service.adopt(f.guild, "2", "10", "14");
+      if (shared) f.addDenyOnlyOverwrite();
+      const entry = service.lookup(f.guild, "room");
+      await service.close(f.guild, "2", entry.id);
+      assert.deepEqual(f.deletedChannels, ["10"]);
+      assert.deepEqual(f.deletedRoles, shared ? [] : ["14"]);
+    } finally {
+      f.db.close();
+    }
   }
 });

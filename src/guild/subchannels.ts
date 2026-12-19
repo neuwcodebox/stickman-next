@@ -386,16 +386,19 @@ export class Subchannels {
     const channel = await this.channel(guild, item.channel_id, role.id, category.id, bot.id);
     const legacyRole = role.name === `Sub-${item.name}`;
     const currentRole = role.name === `stickman-${item.name}` && this.createdByBot(guild.id, id);
-    if (legacyRole) await this.isolatedRole(guild, channel.id, role);
+    const deleteRole =
+      (legacyRole || currentRole) && (await this.roleIsolated(guild, channel.id, role, true));
     this.claim(guild.id, id, "active", "closing");
     try {
       await channel.delete("Confirmed Stickman subchannel closure");
       // Use the original channel-to-role contract only after verifying it has no other use.
-      if (legacyRole || currentRole) {
+      if (deleteRole) {
         await role.delete("Confirmed Stickman subchannel closure");
       }
       this.claim(guild.id, id, "closing", "closed");
-      return "채널을 폐쇄했습니다.";
+      return (legacyRole || currentRole) && !deleteRole
+        ? "채널을 폐쇄했습니다. 참가 역할은 다른 권한에 쓰여 유지했습니다."
+        : "채널을 폐쇄했습니다.";
     } catch {
       this.review(guild.id, id);
       throw new GuildActionError(
@@ -411,21 +414,28 @@ export class Subchannels {
   }
 
   private async isolatedRole(guild: Guild, channelId: string, role: Role) {
+    if (!(await this.roleIsolated(guild, channelId, role, false))) {
+      throw new GuildActionError("참가 역할이 다른 권한도 부여하고 있어 사용할 수 없습니다.");
+    }
+  }
+
+  private async roleIsolated(guild: Guild, channelId: string, role: Role, includeDenies: boolean) {
     if (
       [this.config.memberRoleId, this.config.staffRoleId, this.config.punishRoleId].includes(
         role.id,
       ) ||
-      role.permissions.bitfield !== 0n ||
-      (await guild.channels.fetch()).some(
-        (candidate) =>
-          candidate !== null &&
-          candidate.id !== channelId &&
-          "permissionOverwrites" in candidate &&
-          (candidate.permissionOverwrites.cache.get(role.id)?.allow.bitfield ?? 0n) !== 0n,
-      )
-    ) {
-      throw new GuildActionError("참가 역할이 다른 권한도 부여하고 있어 사용할 수 없습니다.");
-    }
+      role.permissions.bitfield !== 0n
+    )
+      return false;
+    return !(await guild.channels.fetch()).some((candidate) => {
+      if (!candidate || candidate.id === channelId || !("permissionOverwrites" in candidate))
+        return false;
+      const overwrite = candidate.permissionOverwrites.cache.get(role.id);
+      return (
+        (overwrite?.allow.bitfield ?? 0n) !== 0n ||
+        (includeDenies && (overwrite?.deny.bitfield ?? 0n) !== 0n)
+      );
+    });
   }
 
   private scope(guild: Guild) {
