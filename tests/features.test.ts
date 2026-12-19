@@ -1,0 +1,104 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { loadConfig, snowflake } from "../src/config.js";
+import { CommunityStore, experienceFor, isCafeWork } from "../src/features/community.js";
+import { MemoService } from "../src/features/memo.js";
+import { lookupSave, powderReply } from "../src/features/powder.js";
+import { openStore } from "../src/store.js";
+
+test("legacy-style memo history, delete, restore, and isolation", (t) => {
+  const db = openStore(":memory:");
+  t.after(() => db.close());
+  const one = new MemoService(db, "1");
+  const other = new MemoService(db, "2");
+  assert.equal(one.write("한글", "첫 줄", "set"), 0);
+  assert.equal(one.write("한글", "다음 줄", "append-line"), 1);
+  assert.equal(one.current("한글")?.body, "첫 줄\n다음 줄");
+  assert.equal(one.write("한글", "", "delete"), 2);
+  assert.equal(one.resolve("한글").kind, "missing");
+  assert.equal(one.write("한글", "", "restore"), 3);
+  assert.equal(one.revision("한글", 0)?.body, "첫 줄");
+  assert.equal(one.current("한글")?.body, "첫 줄\n다음 줄");
+  assert.deepEqual(other.list("", false), []);
+  assert.equal(other.resolve("한글").kind, "missing");
+  one.write("A", "!redirect B", "set");
+  one.write("B", "!redirect A", "set");
+  assert.equal(one.resolve("A").kind, "cycle");
+  one.write("script", "<script>throw 'this stays text'</script>", "set");
+  assert.equal(one.current("script")?.body, "<script>throw 'this stays text'</script>");
+});
+
+test("keyword matches unique subscribers in the guild, never the author", (t) => {
+  const db = openStore(":memory:");
+  t.after(() => db.close());
+  const one = new CommunityStore(db, "1");
+  const other = new CommunityStore(db, "2");
+  one.toggleKeyword("10", "works");
+  one.toggleKeyword("11", "works");
+  one.toggleKeyword("11", "work");
+  other.toggleKeyword("12", "works");
+  assert.deepEqual(one.subscribers("10", "works"), ["11"]);
+  assert.equal(one.toggleKeyword("11", "works"), "removed");
+  for (let index = 0; index < 9; index++)
+    assert.equal(one.toggleKeyword("11", String(index)), "added");
+  assert.equal(one.toggleKeyword("11", "extra"), "limit");
+});
+
+test("XP carries into the next level and preserves large Discord IDs", (t) => {
+  const db = openStore(":memory:");
+  t.after(() => db.close());
+  const service = new CommunityStore(db, "1");
+  const user = "18446744073709551610";
+  service.setDescription(user, "hi");
+  service.award(user, 990);
+  service.award(user, 25);
+  assert.deepEqual({ ...service.profile(user) }, { description: "hi", level: "1", xp: 15 });
+  assert.equal(snowflake(user, "id"), user);
+  assert.throws(() => snowflake("18446744073709551616", "id"));
+  const config = loadConfig({
+    DISCORD_GUILD_ID: "1",
+    DISCORD_WORKS_CHANNEL_ID: "2",
+    DISCORD_VERIFICATION_CHANNEL_ID: "3",
+  });
+  const content = "https://cafe.naver.com/powdertoy/123";
+  assert.equal(experienceFor({ channelId: "2", content }, config), 500);
+  assert.equal(experienceFor({ channelId: "3", content }, config), 0);
+  assert.equal(
+    isCafeWork(
+      { channelId: "2", content: "https://other.example/?q=https://cafe.naver.com/powdertoy/123" },
+      config,
+    ),
+    false,
+  );
+});
+
+test("TPT contract validates inputs, endpoint, response and failure kinds", async () => {
+  const fetcher: typeof fetch = async (url) => {
+    assert.equal(url, "https://powdertoy.co.uk/Browse/View.json?ID=1");
+    return Response.json({
+      ID: 1,
+      Name: "테스트",
+      Username: "TPT",
+      Description: "Fixture",
+      ScoreUp: 2,
+      ScoreDown: 1,
+    });
+  };
+  assert.equal((await lookupSave("-1", fetcher)).kind, "invalid");
+  const result = await lookupSave("1", fetcher);
+  assert.equal(result.kind, "found");
+  const reply = powderReply(result);
+  assert.equal(reply.embeds?.[0]?.toJSON().url, "https://powdertoy.co.uk/Browse/View.html?ID=1");
+  assert.equal(
+    (await lookupSave("1", async () => new Response(null, { status: 404 }))).kind,
+    "missing",
+  );
+  assert.equal(
+    (await lookupSave("1", async () => new Response(null, { status: 500 }))).kind,
+    "unavailable",
+  );
+  assert.equal(
+    (await lookupSave("1", async () => Response.json({ Name: "wrong schema" }))).kind,
+    "unavailable",
+  );
+});
